@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from metadata_report import generate_report
 from exiftool import ExifToolHelper
 from bulk import chunks, remote_stats, remote_hashes, pull_batch, gib, category
 from collections import defaultdict
@@ -222,12 +223,17 @@ class Worker(QThread):
                         raise RuntimeError("Scan cancelled")
                     stats.update(remote_stats(adb, serial, group))
                     self.metrics.emit(f"Measured {len(stats):,} files")
+                    self.progress.emit(len(stats), sum(map(len, groups.values())))
                 empty = {p for p, stat in stats.items() if stat is not None and stat[0] == 0}
                 if empty:
                     self.log.emit(f"Excluded {len(empty):,} empty files (no media content).")
                 groups = {folder: [p for p in paths if p not in empty] for folder, paths in groups.items()}
                 groups = {folder: paths for folder, paths in groups.items() if paths}
                 self.result.emit((serial, model, groups, stats))
+            elif self.job == "report":
+                self.metrics.emit("Reading metadata from all prepared files...")
+                output, count = generate_report(EXIF, Path(self.destination))
+                self.result.emit(f"Metadata report: {count:,} files. Saved to {output}")
             elif self.job == "preflight":
                 root = Path(self.destination)
                 root.mkdir(parents=True, exist_ok=True)
@@ -475,6 +481,8 @@ class Window(QWidget):
         destination_row = QVBoxLayout()
         self.destination = QLineEdit(str(ROOT / "exports"))
         self.destination.textChanged.connect(self.schedule_summary)
+        self.destination.textChanged.connect(self.destination.setToolTip)
+        self.destination.setToolTip(self.destination.text())
         destination_row.addWidget(self.destination)
         self.browse = button("Browse", "folder", self.browse_destination)
         destination_row.addWidget(self.browse)
@@ -490,6 +498,9 @@ class Window(QWidget):
         self.cancel.setToolTip("The active operation or batch may finish before stopping.")
         self.cancel.setEnabled(False)
         actions.addWidget(self.cancel)
+        self.report_button = button("Generate metadata CSV", "check", self.start_report)
+        self.report_button.setToolTip("Independently read metadata of every prepared file using ExifTool.")
+        actions.addWidget(self.report_button)
         self.open_button = button("Open exports", "folder", self.open_exports)
         actions.addWidget(self.open_button)
         transfer.addLayout(actions)
@@ -505,7 +516,12 @@ class Window(QWidget):
         workspace.setSizes([850, 320])
         layout.addWidget(workspace, 1)
 
-        layout.addWidget(label("03   Transfer activity", "section"))
+        activity_header = QHBoxLayout()
+        activity_header.addWidget(label("03   Transfer activity", "section"))
+        activity_header.addStretch()
+        copy_log = button("Copy log", "check", lambda: QApplication.clipboard().setText(self.logs.toPlainText()))
+        activity_header.addWidget(copy_log)
+        layout.addLayout(activity_header)
         self.live = label("Idle", "muted")
         layout.addWidget(self.live)
         self.bar = QProgressBar()
@@ -515,10 +531,25 @@ class Window(QWidget):
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
         self.logs.setMaximumBlockCount(3000)
-        self.logs.setFixedHeight(72)
+        self.logs.setFixedHeight(90)
         self.logs.setPlaceholderText("Scan and export activity will appear here.")
         layout.addWidget(self.logs)
         self.selection_summary()
+
+    def start_report(self):
+        root = Path(self.destination.text()).expanduser().resolve() / "Samsung_Media"
+        if not (root / "iPhone_Ready").is_dir():
+            QMessageBox.warning(self, "Metadata report", "Export prepared media first.")
+            return
+        self.bar.setRange(0, 0)
+        self.launch(Worker("report", destination=str(root)), self.report_finished)
+
+    def report_finished(self, message):
+        self.logs.appendPlainText(str(message))
+        self.live.setText("Metadata report completed")
+        self.bar.setRange(0, 100)
+        self.bar.setValue(100)
+        QMessageBox.information(self, "Metadata report", str(message))
 
     def open_exports(self):
         path = Path(self.destination.text()).expanduser() / "Samsung_Media"
@@ -544,7 +575,8 @@ class Window(QWidget):
         self.preflight_data = None
         self.scan_button.setEnabled(False)
         self.export_button.setEnabled(False)
-        self.cancel.setEnabled(True)
+        self.cancel.setEnabled(worker.job != "report")
+        self.report_button.setEnabled(False)
         self.repair.setEnabled(False)
         self.destination.setEnabled(False)
         self.tree.setEnabled(False)
@@ -563,6 +595,7 @@ class Window(QWidget):
         self.scan_button.setEnabled(True)
         self.export_button.setEnabled(bool(self.groups))
         self.cancel.setEnabled(False)
+        self.report_button.setEnabled(True)
         self.tree.setEnabled(True)
         self.repair.setEnabled(True)
         self.destination.setEnabled(True)
@@ -731,7 +764,8 @@ class Window(QWidget):
 
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
-            self.stop()
+            if self.worker.job != "report":
+                self.stop()
             event.ignore()
         else:
             event.accept()
