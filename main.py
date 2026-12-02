@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox)
+    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit)
 
 ROOT = Path(__file__).resolve().parent
 ADB = ROOT / "tools/platform-tools/adb.exe"
@@ -159,6 +159,7 @@ class Worker(QThread):
         report = root / "media_report.csv"
         seen = {}
         errors = 0
+        index = 0
         total = len(self.files)
         with report.open("a", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
@@ -167,6 +168,7 @@ class Worker(QThread):
             for index, remote in enumerate(self.files, 1):
                 if self.isInterruptionRequested():
                     break
+                self.log.emit(f"Exporting {index}/{total}: {remote}")
                 target = None
                 temp = None
                 try:
@@ -244,6 +246,13 @@ class Window(QWidget):
         self.repair = QCheckBox("Create separate iPhone-ready copies and recover missing metadata")
         self.repair.setChecked(False)
         layout.addWidget(self.repair)
+        destination_row = QHBoxLayout()
+        self.destination = QLineEdit(str(ROOT / "exports"))
+        destination_row.addWidget(self.destination)
+        browse = QPushButton("Browse destination")
+        browse.clicked.connect(self.browse_destination)
+        destination_row.addWidget(browse)
+        layout.addLayout(destination_row)
         self.export_button = QPushButton("Export selected folders")
         self.export_button.clicked.connect(self.start_export)
         self.export_button.setEnabled(False)
@@ -305,6 +314,11 @@ class Window(QWidget):
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
 
+    def browse_destination(self):
+        dest = QFileDialog.getExistingDirectory(self, "Choose export directory", self.destination.text())
+        if dest:
+            self.destination.setText(dest)
+
     def start_export(self):
         selected = []
         for i in range(self.tree.topLevelItemCount()):
@@ -312,15 +326,29 @@ class Window(QWidget):
             if item.checkState(0) == Qt.CheckState.Checked:
                 selected.extend(self.groups[item.text(0)])
         if not selected:
+            QMessageBox.warning(self, "Selection", "Select at least one folder.")
             return
-        dest = QFileDialog.getExistingDirectory(self, "Choose export directory", str(ROOT))
-        if not dest:
+        base = self.destination.text().strip()
+        if not base:
+            QMessageBox.warning(self, "Destination", "Choose an export directory.")
             return
-        dest = str(Path(dest) / "Samsung_Media")
+        dest = str(Path(base).expanduser().resolve() / "Samsung_Media")
         if Path(dest).resolve().is_relative_to(ROOT) and not Path(dest).resolve().is_relative_to(ROOT / "exports"):
             QMessageBox.warning(self, "Privacy", "Choose a directory outside the repository or inside exports.")
             return
-        self.launch(Worker("export", self.serial, selected, dest, self.repair.isChecked()), self.logs.appendPlainText)
+        try:
+            Path(dest).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.error(str(exc))
+            return
+        self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
+        self.bar.setRange(0, len(selected))
+        self.bar.setValue(0)
+        self.launch(Worker("export", self.serial, selected, dest, self.repair.isChecked()), self.export_finished)
+
+    def export_finished(self, message):
+        self.logs.appendPlainText(str(message))
+        QMessageBox.information(self, "Export result", str(message))
 
     def stop(self):
         if self.worker:
