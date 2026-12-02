@@ -10,7 +10,8 @@ import sys
 import tempfile
 import time
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
+from media_cache import Cache
 from contextlib import ExitStack
 from metadata_report import generate_report
 from exiftool import ExifToolHelper
@@ -34,6 +35,9 @@ VIDEO = set(".mp4 .mov .m4v .3gp .avi .mkv .webm .mts .mpg .mpeg".split())
 WRITABLE_VIDEO = {".mp4", ".mov", ".m4v", ".3gp"}
 
 def run(args, timeout=180):
+    args = list(args)
+    if str(args[0]) == str(EXIF):
+        args[1:1] = ["-charset", "FileName=UTF8"]
     p = subprocess.run([str(x) for x in args], capture_output=True, timeout=timeout)
     if p.returncode:
         raise RuntimeError(f"Exit {p.returncode}: " + (p.stderr.decode("utf-8", "replace").strip() or p.stdout.decode("utf-8", "replace").strip() or "No diagnostic output"))
@@ -173,6 +177,8 @@ def actual_suffix(path):
         return ".png"
     if head.startswith((b"GIF87a", b"GIF89a")):
         return ".gif"
+    if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
+        raise RuntimeError("Invalid media signature; original retained, prepared copy not created")
     return ext
 
 def prepare(path, value, et):
@@ -191,7 +197,10 @@ def prepare(path, value, et):
     tag = "Keys:CreationDate" if ext in WRITABLE_VIDEO else "ExifIFD:DateTimeOriginal"
     read_args = ["-j", "-G1", "-api", "QuickTimeUTC=1",
                  "-CreationDate", "-DateTimeOriginal", path]
-    data = json.loads(run([EXIF, *read_args]).decode("utf-8"))[0]
+    try:
+        data = et.execute_json(*read_args[1:])[0]
+    except Exception:
+        data = json.loads(run([EXIF, *read_args]).decode("utf-8"))[0]
     actual = str(data.get(tag, ""))
     if actual[:19] != value[:19]:
         # Retry with the standalone invocation used in the successful JPEG pilot.
@@ -209,10 +218,11 @@ class Worker(QThread):
     metrics = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, job, serial=None, files=None, destination=None, repair=False, workers=4):
+    def __init__(self, job, serial=None, files=None, destination=None, repair=False, workers=4, reuse_hashes=False):
         super().__init__()
         self.job, self.serial, self.files, self.destination, self.repair = job, serial, files, destination, repair
-        self.workers = max(1, min(8, int(workers)))
+        self.workers = max(1, min(16, int(workers)))
+        self.reuse_hashes = reuse_hashes
 
     def run(self):
         try:
@@ -234,6 +244,31 @@ class Worker(QThread):
                 groups = {folder: [p for p in paths if p not in empty] for folder, paths in groups.items()}
                 groups = {folder: paths for folder, paths in groups.items() if paths}
                 self.result.emit((serial, model, groups, stats))
+            elif self.job == "hash":
+                root = Path(self.destination)
+                root.mkdir(parents=True, exist_ok=True)
+                cache = Cache(root / "media_cache.db")
+                done = hits = indexed = 0
+                try:
+                    for batch in chunks(self.files):
+                        if self.isInterruptionRequested():
+                            break
+                        stats = remote_stats(adb, self.serial, batch)
+                        missing = [p for p in batch if not cache.get(self.serial, p, stats.get(p))]
+                        hits += len(batch) - len(missing)
+                        hashes = remote_hashes(adb, self.serial, missing) if missing else {}
+                        after = remote_stats(adb, self.serial, missing) if missing else {}
+                        for p, digest in hashes.items():
+                            if digest and stats.get(p) and stats.get(p) == after.get(p):
+                                cache.put(self.serial, p, stats[p], digest)
+                                indexed += 1
+                        cache.commit()
+                        done += len(batch)
+                        self.progress.emit(done, len(self.files))
+                        self.metrics.emit(f"Hash indexing: {done:,}/{len(self.files):,} | {hits+indexed:,} valid")
+                    self.result.emit(f"Hash indexing processed {done:,}/{len(self.files):,}; {hits+indexed:,} indexed; {done-hits-indexed:,} failed.")
+                finally:
+                    cache.close()
             elif self.job == "report":
                 self.metrics.emit("Reading metadata from all prepared files...")
                 output, count = generate_report(EXIF, Path(self.destination))
@@ -289,7 +324,7 @@ class Worker(QThread):
             if not hasattr(local, "et"):
                 with helper_lock:
                     local.et = helpers.enter_context(
-                        ExifToolHelper(executable=str(EXIF), common_args=[]))
+                        ExifToolHelper(executable=str(EXIF), common_args=["-charset", "FileName=UTF8"]))
             return local.et
 
         def process(remote, target, size, mtime, digest, duplicate, output, suffix, staging):
@@ -338,6 +373,8 @@ class Worker(QThread):
 
         self.log.emit(f"Parallel metadata workers: {self.workers}; full SHA-256 verification enabled.")
         claimed = {}
+        cache = Cache(root / "media_cache.db")
+        hits = reused = 0
         try:
             with ThreadPoolExecutor(max_workers=self.workers) as pool, report.open("w", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
@@ -348,7 +385,15 @@ class Worker(QThread):
                             break
                         self.log.emit(f"Processing {folder} ({len(batch)} files)")
                         stats = remote_stats(adb, self.serial, batch)
-                        hashes = remote_hashes(adb, self.serial, batch)
+                        hashes = {p: cache.get(self.serial, p, stats.get(p)) for p in batch} if self.reuse_hashes else {}
+                        hits += sum(bool(v) for v in hashes.values())
+                        missing_hashes = [p for p in batch if not hashes.get(p)]
+                        fresh = remote_hashes(adb, self.serial, missing_hashes) if missing_hashes else {}
+                        after = remote_stats(adb, self.serial, missing_hashes) if missing_hashes else {}
+                        for p, digest in fresh.items():
+                            hashes[p] = digest if stats.get(p) == after.get(p) else None
+                            cache.put(self.serial, p, stats.get(p), hashes[p])
+                        cache.commit()
                         targets = {p: safe_path(originals, p) for p in batch}
                         missing = [p for p in batch if not targets[p].exists() and stats.get(p) and hashes.get(p)]
                         need = sum(stats[p][0] for p in missing)
@@ -359,17 +404,22 @@ class Worker(QThread):
                             jobs = {}
                             reserved = 0
                             # Limit in-flight work to the configured worker count.
-                            def drain():
+                            def drain(all_jobs=True):
                                 nonlocal reserved
-                                for future in as_completed(jobs):
-                                    remote, target = jobs[future]
+                                if not jobs:
+                                    return
+                                finished = list(jobs) if all_jobs else wait(jobs, return_when=FIRST_COMPLETED).done
+                                for future in as_completed(finished):
+                                    remote, target, space = jobs.pop(future)
+                                    reserved -= space
                                     try:
                                         row, warning = future.result()
+                                        if row[8]:
+                                            cache.save_prepared(self.serial, remote, row[3], row[8], sha256(Path(row[8])), row[5], row[6], row[7])
                                         record(row, warning)
                                     except Exception as exc:
                                         failure(remote, target, exc)
-                                jobs.clear()
-                                reserved = 0
+                                cache.commit()
 
                             try:
                                 for remote in batch:
@@ -415,12 +465,18 @@ class Worker(QThread):
                                                 drain()
                                                 if shutil.disk_usage(root).free < size * 2:
                                                     raise RuntimeError("Insufficient space for prepared copy")
+                                            saved = cache.prepared(self.serial, remote, digest)
+                                            if saved and saved[0] == str(output) and output.is_file() and sha256(output) == saved[1]:
+                                                reused += 1
+                                                record([remote, str(target), size, digest, duplicate if duplicate != remote else "",
+                                                        saved[2], saved[3], saved[4], str(output)], int("unsupported metadata format" in saved[4]))
+                                                continue
                                             reserved += size * 2
                                         future = pool.submit(process, remote, target, size, mtime, digest,
                                                              duplicate, output, suffix, staging)
-                                        jobs[future] = (remote, target)
+                                        jobs[future] = (remote, target, size * 2 if self.repair else 0)
                                         if len(jobs) >= self.workers:
-                                            drain()
+                                            drain(False)
                                     except Exception as exc:
                                         failure(remote, target, exc)
                             finally:
@@ -430,6 +486,8 @@ class Worker(QThread):
         finally:
             # The executor has joined every thread before closing its ExifTool session.
             helpers.close()
+            cache.close()
+        self.log.emit(f"Hash cache hits: {hits:,}; verified prepared copies reused: {reused:,}")
         self.progress.emit(done, total)
         self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {done-errors:,} without errors; {errors} errors; {warnings} warnings. Report: {report}")
 
@@ -554,11 +612,15 @@ class Window(QWidget):
         transfer.addWidget(self.repair)
         transfer.addWidget(label("Parallel metadata workers", "muted"))
         self.worker_count = QComboBox()
-        for count in (1, 2, 4, 8):
+        for count in (1, 2, 4, 8, 16):
             self.worker_count.addItem(str(count) + (" (recommended)" if count == 4 else ""), count)
-        self.worker_count.setCurrentIndex(2)
+        self.worker_count.setCurrentIndex(3)
         self.worker_count.setToolTip("All worker counts retain full SHA-256 and metadata verification.")
         transfer.addWidget(self.worker_count)
+        self.cached_hashes = QCheckBox("Reuse indexed source hashes")
+        self.cached_hashes.setChecked(False)
+        self.cached_hashes.setToolTip("Optional: reuse hashes matching device, path, size and mtime. Strict mode rehashes the phone every export.")
+        transfer.addWidget(self.cached_hashes)
         transfer.addWidget(label("Destination", "muted"))
         destination_row = QVBoxLayout()
         self.destination = QLineEdit(str(ROOT / "exports"))
@@ -580,6 +642,8 @@ class Window(QWidget):
         self.cancel.setToolTip("The active operation or batch may finish before stopping.")
         self.cancel.setEnabled(False)
         actions.addWidget(self.cancel)
+        self.hash_button = button("Preload SHA-256 index", "shield", self.start_hash)
+        actions.addWidget(self.hash_button)
         self.report_button = button("Generate metadata CSV", "check", self.start_report)
         self.report_button.setToolTip("Independently read metadata of every prepared file using ExifTool.")
         actions.addWidget(self.report_button)
@@ -617,6 +681,18 @@ class Window(QWidget):
         self.logs.setPlaceholderText("Scan and export activity will appear here.")
         layout.addWidget(self.logs)
         self.selection_summary()
+
+    def start_hash(self):
+        selected = self.selected_paths()
+        if not selected:
+            QMessageBox.warning(self, "Hash index", "Scan and select folders first.")
+            return
+        root = Path(self.destination.text()).expanduser().resolve() / "Samsung_Media"
+        if root.is_relative_to(ROOT) and not root.is_relative_to(ROOT / "exports"):
+            QMessageBox.warning(self, "Privacy", "Choose a directory outside the repository or inside exports.")
+            return
+        self.bar.setRange(0, len(selected))
+        self.launch(Worker("hash", self.serial, selected, str(root)), self.export_finished)
 
     def start_report(self):
         root = Path(self.destination.text()).expanduser().resolve() / "Samsung_Media"
@@ -659,6 +735,8 @@ class Window(QWidget):
         self.export_button.setEnabled(False)
         self.cancel.setEnabled(worker.job != "report")
         self.report_button.setEnabled(False)
+        self.hash_button.setEnabled(False)
+        self.cached_hashes.setEnabled(False)
         self.repair.setEnabled(False)
         self.worker_count.setEnabled(False)
         self.destination.setEnabled(False)
@@ -679,6 +757,8 @@ class Window(QWidget):
         self.export_button.setEnabled(bool(self.groups))
         self.cancel.setEnabled(False)
         self.report_button.setEnabled(True)
+        self.hash_button.setEnabled(True)
+        self.cached_hashes.setEnabled(True)
         self.tree.setEnabled(True)
         self.repair.setEnabled(True)
         self.worker_count.setEnabled(True)
@@ -836,7 +916,7 @@ class Window(QWidget):
         self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
         self.bar.setRange(0, len(selected))
         self.bar.setValue(0)
-        self.launch(Worker("export", serial, selected, dest, repair, self.worker_count.currentData()), self.export_finished)
+        self.launch(Worker("export", serial, selected, dest, repair, self.worker_count.currentData(), self.cached_hashes.isChecked()), self.export_finished)
 
     def export_finished(self, message):
         self.logs.appendPlainText(str(message))
