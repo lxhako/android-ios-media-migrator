@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from metadata_report import generate_report
 from exiftool import ExifToolHelper
 from bulk import chunks, remote_stats, remote_hashes, pull_batch, gib, category
@@ -21,7 +24,7 @@ from PySide6.QtGui import QFont, QPalette, QColor
 from appearance import STYLE, icon, stat_card, CATEGORY_ICONS
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView, QFrame, QSplitter, QScrollArea, QSizePolicy)
+    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView, QFrame, QSplitter, QScrollArea, QSizePolicy, QComboBox)
 
 ROOT = Path(__file__).resolve().parent
 ADB = ROOT / "tools/platform-tools/adb.exe"
@@ -206,9 +209,10 @@ class Worker(QThread):
     metrics = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, job, serial=None, files=None, destination=None, repair=False):
+    def __init__(self, job, serial=None, files=None, destination=None, repair=False, workers=4):
         super().__init__()
         self.job, self.serial, self.files, self.destination, self.repair = job, serial, files, destination, repair
+        self.workers = max(1, min(8, int(workers)))
 
     def run(self):
         try:
@@ -274,90 +278,161 @@ class Worker(QThread):
         by_folder = defaultdict(list)
         for path in self.files:
             by_folder[str(PurePosixPath(path).parent)].append(path)
-        with ExifToolHelper(executable=str(EXIF), common_args=[]) as et, report.open("w", encoding="utf-8-sig", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(["android_path","local_path","bytes","sha256","duplicate_of","date","date_source","status","prepared_path"])
-            for folder, paths in by_folder.items():
-                for batch in chunks(paths):
+
+        # Each thread owns its own persistent ExifTool process. No shared protocol
+        # streams, temporary filenames, report writer or duplicate dictionary.
+        local = threading.local()
+        helper_lock = threading.Lock()
+        helpers = ExitStack()
+
+        def helper():
+            if not hasattr(local, "et"):
+                with helper_lock:
+                    local.et = helpers.enter_context(
+                        ExifToolHelper(executable=str(EXIF), common_args=[]))
+            return local.et
+
+        def process(remote, target, size, mtime, digest, duplicate, output, suffix, staging):
+            status = "verified original"
+            warning = 0
+            et = helper()
+            value, source, embedded = metadata(target, mtime, et)
+            if self.repair:
+                if suffix != target.suffix.lower():
+                    status += f"; corrected extension to {suffix}"
+                output.parent.mkdir(parents=True, exist_ok=True)
+                # Independent working directory per file, preserving the real extension.
+                with tempfile.TemporaryDirectory(prefix="prepare_", dir=staging) as work:
+                    prepared = Path(work) / ("prepared" + suffix)
+                    try:
+                        shutil.copy2(target, prepared)
+                        if not embedded:
+                            note = prepare(prepared, value, et)
+                            status += "; " + note
+                            warning = int(note.startswith("unsupported"))
+                        set_prepared_times(prepared, value, et)
+                        prepared.replace(output)
+                    except Exception as exc:
+                        raise RuntimeError("Prepared copy failed: " + str(exc)) from exc
+            return [remote, str(target), size, digest, duplicate if duplicate != remote else "",
+                    value, source, status, str(output or "")], warning
+
+        # The coordinator alone writes originals and reports, and reserves output
+        # names before scheduling work. All tasks finish before staging is removed.
+        def record(row, warning=0):
+            nonlocal done, errors, warnings
+            writer.writerow(row)
+            done += 1
+            errors += int(row[7].startswith("ERROR:"))
+            warnings += warning
+            stream.flush()
+            if done % 10 == 0 or done == total or row[7].startswith("ERROR:"):
+                elapsed = max(time.monotonic() - started, .001)
+                eta = elapsed / done * (total - done)
+                self.progress.emit(done, total)
+                self.metrics.emit(f"{done:,}/{total:,} | {transferred/1024**2/elapsed:.2f} MiB/s effective copy | ETA {eta/60:.1f} min | {errors} errors | {warnings} warnings")
+
+        def failure(remote, target, exc):
+            self.log.emit(f"Error: {remote}: {exc}")
+            record([remote, str(target), "", "", "", "", "", "ERROR: " + str(exc), ""])
+
+        self.log.emit(f"Parallel metadata workers: {self.workers}; full SHA-256 verification enabled.")
+        claimed = {}
+        try:
+            with ThreadPoolExecutor(max_workers=self.workers) as pool, report.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["android_path","local_path","bytes","sha256","duplicate_of","date","date_source","status","prepared_path"])
+                for folder, paths in by_folder.items():
+                    for batch in chunks(paths):
+                        if self.isInterruptionRequested():
+                            break
+                        self.log.emit(f"Processing {folder} ({len(batch)} files)")
+                        stats = remote_stats(adb, self.serial, batch)
+                        hashes = remote_hashes(adb, self.serial, batch)
+                        targets = {p: safe_path(originals, p) for p in batch}
+                        missing = [p for p in batch if not targets[p].exists() and stats.get(p) and hashes.get(p)]
+                        need = sum(stats[p][0] for p in missing)
+                        if shutil.disk_usage(root).free < need:
+                            raise RuntimeError("Insufficient disk space for the next batch")
+                        with tempfile.TemporaryDirectory(prefix="stage_", dir=root) as staging:
+                            pulled = pull_batch(adb, self.serial, missing, staging)
+                            jobs = {}
+                            reserved = 0
+                            # Limit in-flight work to the configured worker count.
+                            def drain():
+                                nonlocal reserved
+                                for future in as_completed(jobs):
+                                    remote, target = jobs[future]
+                                    try:
+                                        row, warning = future.result()
+                                        record(row, warning)
+                                    except Exception as exc:
+                                        failure(remote, target, exc)
+                                jobs.clear()
+                                reserved = 0
+
+                            try:
+                                for remote in batch:
+                                    if self.isInterruptionRequested():
+                                        break
+                                    target = targets[remote]
+                                    try:
+                                        if not stats.get(remote) or not hashes.get(remote):
+                                            raise RuntimeError("Unable to read Android size or SHA-256")
+                                        size, mtime = stats[remote]
+                                        if size == 0:
+                                            raise RuntimeError("Source became empty after inventory; no media content")
+                                        digest = hashes[remote]
+                                        key = os.path.normcase(str(target.resolve()))
+                                        if key in claimed and claimed[key] != remote:
+                                            raise RuntimeError("Original path collision")
+                                        claimed[key] = remote
+                                        target.parent.mkdir(parents=True, exist_ok=True)
+                                        if target.exists():
+                                            if target.stat().st_size != size or sha256(target) != digest:
+                                                raise RuntimeError("Existing original differs; use another export directory")
+                                        else:
+                                            temp = pulled.get(remote)
+                                            if temp is None or temp.stat().st_size != size or sha256(temp) != digest:
+                                                raise RuntimeError("Pull failed or SHA-256 mismatch; retry export")
+                                            temp.replace(target)
+                                            transferred += size
+                                        os.utime(target, (mtime, mtime))
+                                        duplicate = seen.setdefault(digest, remote)
+                                        output = None
+                                        suffix = target.suffix.lower()
+                                        if self.repair:
+                                            output = safe_path(ready, remote)
+                                            suffix = actual_suffix(target)
+                                            if suffix != target.suffix.lower():
+                                                output = output.with_name(output.name + suffix)
+                                                self.log.emit(f"Corrected format: {remote} -> {output.name}")
+                                            key = os.path.normcase(str(output.resolve()))
+                                            if key in claimed and claimed[key] != remote:
+                                                raise RuntimeError("Prepared path collision")
+                                            claimed[key] = remote
+                                            if shutil.disk_usage(root).free < reserved + size * 2:
+                                                drain()
+                                                if shutil.disk_usage(root).free < size * 2:
+                                                    raise RuntimeError("Insufficient space for prepared copy")
+                                            reserved += size * 2
+                                        future = pool.submit(process, remote, target, size, mtime, digest,
+                                                             duplicate, output, suffix, staging)
+                                        jobs[future] = (remote, target)
+                                        if len(jobs) >= self.workers:
+                                            drain()
+                                    except Exception as exc:
+                                        failure(remote, target, exc)
+                            finally:
+                                drain()
                     if self.isInterruptionRequested():
                         break
-                    self.log.emit(f"Processing {folder} ({len(batch)} files)")
-                    stats = remote_stats(adb, self.serial, batch)
-                    hashes = remote_hashes(adb, self.serial, batch)
-                    targets = {p: safe_path(originals, p) for p in batch}
-                    missing = [p for p in batch if not targets[p].exists() and stats.get(p) and hashes.get(p)]
-                    need = sum(stats[p][0] for p in missing)
-                    if shutil.disk_usage(root).free < need:
-                        raise RuntimeError("Insufficient disk space for the next batch")
-                    with tempfile.TemporaryDirectory(prefix="stage_", dir=root) as staging:
-                        pulled = pull_batch(adb, self.serial, missing, staging)
-                        for remote in batch:
-                            if self.isInterruptionRequested():
-                                break
-                            target = targets[remote]
-                            output = None
-                            try:
-                                if not stats.get(remote) or not hashes.get(remote):
-                                    raise RuntimeError("Unable to read Android size or SHA-256")
-                                size, mtime = stats[remote]
-                                if size == 0:
-                                    raise RuntimeError("Source became empty after inventory; no media content")
-                                remote_hash = hashes[remote]
-                                target.parent.mkdir(parents=True, exist_ok=True)
-                                if target.exists():
-                                    if target.stat().st_size != size or sha256(target) != remote_hash:
-                                        raise RuntimeError("Existing original differs; use another export directory")
-                                else:
-                                    temp = pulled.get(remote)
-                                    if temp is None or temp.stat().st_size != size or sha256(temp) != remote_hash:
-                                        raise RuntimeError("Pull failed or SHA-256 mismatch; retry export")
-                                    temp.replace(target)
-                                    transferred += size
-                                os.utime(target, (mtime, mtime))
-                                duplicate = seen.setdefault(remote_hash, remote)
-                                value, source, embedded = metadata(target, mtime, et)
-                                status = "verified original"
-                                if self.repair:
-                                    output = safe_path(ready, remote)
-                                    suffix = actual_suffix(target)
-                                    if suffix != target.suffix.lower():
-                                        # Retain original extension in corrected name to avoid
-                                        # collision with a genuine same-stem file of this type.
-                                        output = output.with_name(output.name + suffix)
-                                        status += f"; corrected extension to {suffix}"
-                                        self.log.emit(f"Corrected format: {remote} -> {output.name}")
-                                    output.parent.mkdir(parents=True, exist_ok=True)
-                                    if shutil.disk_usage(output.parent).free < size * 2:
-                                        raise RuntimeError("Insufficient space for prepared copy")
-                                    # Prepare in staging, then replace only after verification.
-                                    prepared = Path(staging) / ("prepared" + suffix)
-                                    try:
-                                        shutil.copy2(target, prepared)
-                                        if not embedded:
-                                            note = prepare(prepared, value, et)
-                                            status += "; " + note
-                                            if note.startswith("unsupported"):
-                                                warnings += 1
-                                        set_prepared_times(prepared, value, et)
-                                        prepared.replace(output)
-                                    except Exception as exc:
-                                        raise RuntimeError("Prepared copy failed: " + str(exc)) from exc
-                                    finally:
-                                        prepared.unlink(missing_ok=True)
-                                writer.writerow([remote, str(target), size, remote_hash, duplicate if duplicate != remote else "", value, source, status, str(output or "")])
-                            except Exception as exc:
-                                errors += 1
-                                writer.writerow([remote, str(target), "", "", "", "", "", "ERROR: " + str(exc), ""])
-                                self.log.emit(f"Error: {remote}: {exc}")
-                            done += 1
-                            stream.flush()
-                            elapsed = max(time.monotonic() - started, .001)
-                            eta = elapsed / done * (total - done)
-                            self.progress.emit(done, total)
-                            self.metrics.emit(f"{done:,}/{total:,} | {transferred/1024**2/elapsed:.2f} MiB/s effective copy | ETA {eta/60:.1f} min | {errors} errors | {warnings} warnings")
-                if self.isInterruptionRequested():
-                    break
+        finally:
+            # The executor has joined every thread before closing its ExifTool session.
+            helpers.close()
+        self.progress.emit(done, total)
         self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {done-errors:,} without errors; {errors} errors; {warnings} warnings. Report: {report}")
+
 
 class Window(QWidget):
     def __init__(self):
@@ -477,6 +552,13 @@ class Window(QWidget):
         self.repair.setChecked(True)
         self.repair.toggled.connect(self.schedule_summary)
         transfer.addWidget(self.repair)
+        transfer.addWidget(label("Parallel metadata workers", "muted"))
+        self.worker_count = QComboBox()
+        for count in (1, 2, 4, 8):
+            self.worker_count.addItem(str(count) + (" (recommended)" if count == 4 else ""), count)
+        self.worker_count.setCurrentIndex(2)
+        self.worker_count.setToolTip("All worker counts retain full SHA-256 and metadata verification.")
+        transfer.addWidget(self.worker_count)
         transfer.addWidget(label("Destination", "muted"))
         destination_row = QVBoxLayout()
         self.destination = QLineEdit(str(ROOT / "exports"))
@@ -578,6 +660,7 @@ class Window(QWidget):
         self.cancel.setEnabled(worker.job != "report")
         self.report_button.setEnabled(False)
         self.repair.setEnabled(False)
+        self.worker_count.setEnabled(False)
         self.destination.setEnabled(False)
         self.tree.setEnabled(False)
         self.browse.setEnabled(False)
@@ -598,6 +681,7 @@ class Window(QWidget):
         self.report_button.setEnabled(True)
         self.tree.setEnabled(True)
         self.repair.setEnabled(True)
+        self.worker_count.setEnabled(True)
         self.destination.setEnabled(True)
         self.browse.setEnabled(True)
         for control in self.selection_buttons:
@@ -752,7 +836,7 @@ class Window(QWidget):
         self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
         self.bar.setRange(0, len(selected))
         self.bar.setValue(0)
-        self.launch(Worker("export", serial, selected, dest, repair), self.export_finished)
+        self.launch(Worker("export", serial, selected, dest, repair, self.worker_count.currentData()), self.export_finished)
 
     def export_finished(self, message):
         self.logs.appendPlainText(str(message))
