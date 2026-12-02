@@ -7,6 +7,10 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+from exiftool import ExifToolHelper
+from bulk import chunks, remote_stats, remote_hashes, pull_batch, gib, category
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -54,7 +58,7 @@ def scan(serial):
         rel = PurePosixPath(p[len(prefix):])
         if rel.suffix.lower() not in EXT:
             continue
-        if any(x.casefold() in {"whatsapp stickers", "whatsapp sticker packs", "whatsapp backup excluded stickers", "whatsapp profile photos", "whatsapp bug report attachments", "cache", "thumbnails"} for x in rel.parts):
+        if any(("whatsapp" in x.casefold() and "sticker" in x.casefold()) or x.casefold() in {"whatsapp stickers", "whatsapp sticker packs", "whatsapp backup excluded stickers", "whatsapp profile photos", "whatsapp bug report attachments", "cache", "thumbnails"} for x in rel.parts):
             continue
         groups[str(rel.parent)].append(p)
     return dict(sorted(groups.items()))
@@ -93,9 +97,9 @@ def filename_date(name):
             pass
     return None, ""
 
-def metadata(path, mtime):
-    data = json.loads(run([EXIF, "-j", "-G1", "-api", "QuickTimeUTC=1", "-DateTimeOriginal", "-CreateDate",
-                          "-CreationDate", "-DateCreated", path]).decode("utf-8"))[0]
+def metadata(path, mtime, et):
+    data = et.execute_json("-G1", "-api", "QuickTimeUTC=1", "-DateTimeOriginal",
+                           "-CreateDate", "-CreationDate", "-DateCreated", "-OffsetTimeOriginal", path)[0]
     for key in ("ExifIFD:DateTimeOriginal", "XMP-exif:DateTimeOriginal", "Keys:CreationDate",
                 "QuickTime:CreateDate", "ExifIFD:CreateDate", "XMP-xmp:CreateDate",
                 "XMP-photoshop:DateCreated"):
@@ -103,10 +107,19 @@ def metadata(path, mtime):
         try:
             d = datetime.strptime(value[:19], "%Y:%m:%d %H:%M:%S")
             if 1900 <= d.year <= datetime.now().year:
+                if key == "ExifIFD:DateTimeOriginal" and len(value) == 19:
+                    value += str(data.get("ExifIFD:OffsetTimeOriginal", ""))
                 return value, key, True
         except ValueError:
             pass
+    # Recognize Unix millisecond names only when consistent with the Android date.
     d, source = filename_date(path.name)
+    if not d:
+        epoch = re.fullmatch(r"(?:ae_)?(\d{13})", path.stem)
+        if epoch:
+            candidate = int(epoch.group(1)) / 1000
+            if abs(candidate - mtime) < 86400:
+                d, source = datetime.fromtimestamp(candidate), "filename epoch (estimated)"
     if d and source == "filename (day only)":
         original = datetime.fromtimestamp(mtime)
         if original.date() == d.date():
@@ -117,7 +130,7 @@ def metadata(path, mtime):
         source = "Android modification time (estimated)"
     return d.strftime("%Y:%m:%d %H:%M:%S"), source, False
 
-def set_prepared_times(path, value):
+def set_prepared_times(path, value, et):
     # Use the historical capture/estimated date for the prepared copy only.
     # Preserve an explicit offset when provided; otherwise use Windows local time.
     text = value[:10].replace(":", "-") + value[10:]
@@ -127,9 +140,9 @@ def set_prepared_times(path, value):
         stamp = datetime.strptime(value[:19], "%Y:%m:%d %H:%M:%S").timestamp()
     os.utime(path, (stamp, stamp))
     if os.name == "nt":
-        run([EXIF, "-FileCreateDate=" + value, path])
+        et.execute("-FileCreateDate=" + value, path)
 
-def prepare(path, value):
+def prepare(path, value, et):
     ext = path.suffix.lower()
     if ext in WRITABLE_VIDEO:
         args = ["-api", "QuickTimeUTC=1", "-QuickTime:CreateDate=" + value, "-Keys:CreationDate=" + value]
@@ -137,8 +150,8 @@ def prepare(path, value):
         args = ["-EXIF:DateTimeOriginal=" + value, "-EXIF:CreateDate=" + value]
     else:
         return "unsupported metadata format"
-    run([EXIF, "-overwrite_original", "-P", *args, path])
-    actual, source, embedded = metadata(path, path.stat().st_mtime)
+    et.execute("-overwrite_original", "-P", *args, path)
+    actual, source, embedded = metadata(path, path.stat().st_mtime, et)
     if not embedded or actual[:19] != value[:19]:
         raise RuntimeError("Recovered capture date could not be verified: " + actual)
     return "metadata written and verified (estimated)"
@@ -147,6 +160,7 @@ class Worker(QThread):
     result = Signal(object)
     log = Signal(str)
     progress = Signal(int, int)
+    metrics = Signal(str)
     failed = Signal(str)
 
     def __init__(self, job, serial=None, files=None, destination=None, repair=False):
@@ -158,7 +172,15 @@ class Worker(QThread):
             if self.job == "scan":
                 serial = device()
                 model = adb(serial, "shell", "getprop ro.product.model").decode().strip()
-                self.result.emit((serial, model, scan(serial)))
+                groups = scan(serial)
+                self.log.emit(f"Found {sum(map(len, groups.values())):,} media files. Measuring storage...")
+                stats = {}
+                for group in chunks([p for paths in groups.values() for p in paths]):
+                    if self.isInterruptionRequested():
+                        raise RuntimeError("Scan cancelled")
+                    stats.update(remote_stats(adb, serial, group))
+                    self.metrics.emit(f"Measured {len(stats):,} files")
+                self.result.emit((serial, model, groups, stats))
             else:
                 self.export()
         except Exception as exc:
@@ -171,68 +193,86 @@ class Worker(QThread):
         originals.mkdir(parents=True, exist_ok=True)
         if self.repair:
             ready.mkdir(parents=True, exist_ok=True)
-        report = root / "media_report.csv"
+        report = root / ("media_report_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".csv")
         seen = {}
-        errors = 0
-        index = 0
+        errors = warnings = done = transferred = 0
         total = len(self.files)
-        with report.open("a", encoding="utf-8-sig", newline="") as stream:
+        started = time.monotonic()
+        by_folder = defaultdict(list)
+        for path in self.files:
+            by_folder[str(PurePosixPath(path).parent)].append(path)
+        with ExifToolHelper(executable=str(EXIF)) as et, report.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
-            if stream.tell() == 0:
-                writer.writerow(["android_path","local_path","bytes","sha256","duplicate_of","date","date_source","status"])
-            for index, remote in enumerate(self.files, 1):
+            writer.writerow(["android_path","local_path","bytes","sha256","duplicate_of","date","date_source","status"])
+            for folder, paths in by_folder.items():
+                for batch in chunks(paths):
+                    if self.isInterruptionRequested():
+                        break
+                    self.log.emit(f"Processing {folder} ({len(batch)} files)")
+                    stats = remote_stats(adb, self.serial, batch)
+                    hashes = remote_hashes(adb, self.serial, batch)
+                    targets = {p: safe_path(originals, p) for p in batch}
+                    missing = [p for p in batch if not targets[p].exists() and stats.get(p) and hashes.get(p)]
+                    need = sum(stats[p][0] for p in missing)
+                    if shutil.disk_usage(root).free < need:
+                        raise RuntimeError("Insufficient disk space for the next batch")
+                    with tempfile.TemporaryDirectory(prefix="stage_", dir=root) as staging:
+                        pulled = pull_batch(adb, self.serial, missing, staging)
+                        for remote in batch:
+                            if self.isInterruptionRequested():
+                                break
+                            target = targets[remote]
+                            try:
+                                if not stats.get(remote) or not hashes.get(remote):
+                                    raise RuntimeError("Unable to read Android size or SHA-256")
+                                size, mtime = stats[remote]
+                                remote_hash = hashes[remote]
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                if target.exists():
+                                    if target.stat().st_size != size or sha256(target) != remote_hash:
+                                        raise RuntimeError("Existing original differs; use another export directory")
+                                else:
+                                    temp = pulled.get(remote)
+                                    if temp is None or temp.stat().st_size != size or sha256(temp) != remote_hash:
+                                        raise RuntimeError("Pull failed or SHA-256 mismatch; retry export")
+                                    temp.replace(target)
+                                    transferred += size
+                                os.utime(target, (mtime, mtime))
+                                duplicate = seen.setdefault(remote_hash, remote)
+                                value, source, embedded = metadata(target, mtime, et)
+                                status = "verified original"
+                                if self.repair:
+                                    output = safe_path(ready, remote)
+                                    output.parent.mkdir(parents=True, exist_ok=True)
+                                    if shutil.disk_usage(output.parent).free < size * 2:
+                                        raise RuntimeError("Insufficient space for prepared copy")
+                                    # Prepare in staging, then replace only after verification.
+                                    prepared = Path(staging) / ("prepared" + target.suffix)
+                                    try:
+                                        shutil.copy2(target, prepared)
+                                        if not embedded:
+                                            note = prepare(prepared, value, et)
+                                            status += "; " + note
+                                            if note.startswith("unsupported"):
+                                                warnings += 1
+                                        set_prepared_times(prepared, value, et)
+                                        prepared.replace(output)
+                                    finally:
+                                        prepared.unlink(missing_ok=True)
+                                writer.writerow([remote, str(target), size, remote_hash, duplicate if duplicate != remote else "", value, source, status])
+                            except Exception as exc:
+                                errors += 1
+                                writer.writerow([remote, str(target), "", "", "", "", "", "ERROR: " + str(exc)])
+                                self.log.emit(f"Error: {remote}: {exc}")
+                            done += 1
+                            stream.flush()
+                            elapsed = max(time.monotonic() - started, .001)
+                            eta = elapsed / done * (total - done)
+                            self.progress.emit(done, total)
+                            self.metrics.emit(f"{done:,}/{total:,} | {transferred/1024**2/elapsed:.2f} MiB/s effective copy | ETA {eta/60:.1f} min | {errors} errors | {warnings} warnings")
                 if self.isInterruptionRequested():
                     break
-                self.log.emit(f"Exporting {index}/{total}: {remote}")
-                target = None
-                temp = None
-                try:
-                    stat = adb(self.serial, "shell", "stat -c '%s %Y' " + shlex.quote(remote)).decode().strip().split()
-                    size, mtime = map(int, stat)
-                    target = safe_path(originals, remote)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    # Never overwrite existing backup files. Verify existing bytes against phone hash.
-                    if target.exists():
-                        remote_hash = adb(self.serial, "shell", "sha256sum " + shlex.quote(remote), timeout=600).decode().split()[0]
-                        if target.stat().st_size != size or sha256(target) != remote_hash:
-                            raise RuntimeError("Existing backup differs; use a new export directory")
-                    else:
-                        temp = target.with_name(target.name + ".partial")
-                        if shutil.disk_usage(target.parent).free < size:
-                            raise RuntimeError("Insufficient disk space")
-                        adb(self.serial, "pull", "-a", remote, str(temp), timeout=3600)
-                        if temp.stat().st_size != size:
-                            raise RuntimeError("Size mismatch")
-                        remote_hash = adb(self.serial, "shell", "sha256sum " + shlex.quote(remote), timeout=600).decode().split()[0]
-                        if sha256(temp) != remote_hash:
-                            raise RuntimeError("SHA-256 mismatch")
-                        temp.replace(target)
-                    os.utime(target, (mtime, mtime))
-                    digest = sha256(target)
-                    duplicate = seen.setdefault(digest, remote)
-                    value, source, embedded = metadata(target, mtime)
-                    status = "verified original"
-                    if self.repair:
-                        output = safe_path(ready, remote)
-                        output.parent.mkdir(parents=True, exist_ok=True)
-                        if shutil.disk_usage(output.parent).free < size:
-                            raise RuntimeError("Insufficient disk space for prepared copy")
-                        shutil.copy2(target, output)
-                        if not embedded:
-                            status += "; " + prepare(output, value)
-                        set_prepared_times(output, value)
-                    writer.writerow([remote, str(target), size, digest, duplicate if duplicate != remote else "", value, source, status])
-                except Exception as exc:
-                    errors += 1
-                    if temp and temp.exists():
-                        temp.unlink()
-                    writer.writerow([remote, str(target or ""), "", "", "", "", "", "ERROR: " + str(exc)])
-                    self.log.emit(f"Error: {remote}: {exc}")
-                stream.flush()
-                self.progress.emit(index, total)
-                if index % 20 == 0 or index == total:
-                    self.log.emit(f"Processed {index}/{total}; errors: {errors}")
-        self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {index if total else 0}/{total} files; {errors} errors. Report: {report}")
+        self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {errors} errors; {warnings} warnings. Report: {report}")
 
 class Window(QWidget):
     def __init__(self):
