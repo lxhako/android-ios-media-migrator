@@ -151,6 +151,24 @@ def set_prepared_times(path, value, et):
         except Exception:
             run([EXIF, "-FileCreateDate=" + value, path])
 
+def actual_suffix(path):
+    with path.open("rb") as stream:
+        head = stream.read(32)
+    ext = path.suffix.lower()
+    if head[:4] == b"RIFF":
+        if head[8:12] == b"WEBP":
+            return ".webp"
+        if head[8:12] == b"AVI ":
+            return ".avi"
+        raise RuntimeError("Unrecognized RIFF media subtype")
+    if head.startswith(b"\xff\xd8\xff"):
+        return ext if ext in {".jpg", ".jpeg"} else ".jpg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    return ext
+
 def prepare(path, value, et):
     ext = path.suffix.lower()
     if ext in WRITABLE_VIDEO:
@@ -225,7 +243,7 @@ class Worker(QThread):
             by_folder[str(PurePosixPath(path).parent)].append(path)
         with ExifToolHelper(executable=str(EXIF), common_args=[]) as et, report.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow(["android_path","local_path","bytes","sha256","duplicate_of","date","date_source","status"])
+            writer.writerow(["android_path","local_path","bytes","sha256","duplicate_of","date","date_source","status","prepared_path"])
             for folder, paths in by_folder.items():
                 for batch in chunks(paths):
                     if self.isInterruptionRequested():
@@ -244,6 +262,7 @@ class Worker(QThread):
                             if self.isInterruptionRequested():
                                 break
                             target = targets[remote]
+                            output = None
                             try:
                                 if not stats.get(remote) or not hashes.get(remote):
                                     raise RuntimeError("Unable to read Android size or SHA-256")
@@ -265,11 +284,18 @@ class Worker(QThread):
                                 status = "verified original"
                                 if self.repair:
                                     output = safe_path(ready, remote)
+                                    suffix = actual_suffix(target)
+                                    if suffix != target.suffix.lower():
+                                        # Retain original extension in corrected name to avoid
+                                        # collision with a genuine same-stem file of this type.
+                                        output = output.with_name(output.name + suffix)
+                                        status += f"; corrected extension to {suffix}"
+                                        self.log.emit(f"Corrected format: {remote} -> {output.name}")
                                     output.parent.mkdir(parents=True, exist_ok=True)
                                     if shutil.disk_usage(output.parent).free < size * 2:
                                         raise RuntimeError("Insufficient space for prepared copy")
                                     # Prepare in staging, then replace only after verification.
-                                    prepared = Path(staging) / ("prepared" + target.suffix)
+                                    prepared = Path(staging) / ("prepared" + suffix)
                                     try:
                                         shutil.copy2(target, prepared)
                                         if not embedded:
@@ -283,10 +309,10 @@ class Worker(QThread):
                                         raise RuntimeError("Prepared copy failed: " + str(exc)) from exc
                                     finally:
                                         prepared.unlink(missing_ok=True)
-                                writer.writerow([remote, str(target), size, remote_hash, duplicate if duplicate != remote else "", value, source, status])
+                                writer.writerow([remote, str(target), size, remote_hash, duplicate if duplicate != remote else "", value, source, status, str(output or "")])
                             except Exception as exc:
                                 errors += 1
-                                writer.writerow([remote, str(target), "", "", "", "", "", "ERROR: " + str(exc)])
+                                writer.writerow([remote, str(target), "", "", "", "", "", "ERROR: " + str(exc), ""])
                                 self.log.emit(f"Error: {remote}: {exc}")
                             done += 1
                             stream.flush()
