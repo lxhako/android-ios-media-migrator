@@ -15,7 +15,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from PySide6.QtCore import QThread, Signal, Qt
+from PySide6.QtCore import QThread, Signal, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem, QFileDialog,
     QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView)
@@ -220,7 +220,32 @@ class Worker(QThread):
                         raise RuntimeError("Scan cancelled")
                     stats.update(remote_stats(adb, serial, group))
                     self.metrics.emit(f"Measured {len(stats):,} files")
+                empty = {p for p, stat in stats.items() if stat is not None and stat[0] == 0}
+                if empty:
+                    self.log.emit(f"Excluded {len(empty):,} empty files (no media content).")
+                groups = {folder: [p for p in paths if p not in empty] for folder, paths in groups.items()}
+                groups = {folder: paths for folder, paths in groups.items() if paths}
                 self.result.emit((serial, model, groups, stats))
+            elif self.job == "preflight":
+                root = Path(self.destination)
+                root.mkdir(parents=True, exist_ok=True)
+                stats = remote_stats(adb, self.serial, self.files)
+                missing = prepared = largest = unknown = 0
+                for p in self.files:
+                    if self.isInterruptionRequested():
+                        raise RuntimeError("Preflight cancelled")
+                    stat = stats.get(p)
+                    if stat is None:
+                        unknown += 1
+                        continue
+                    size = stat[0]
+                    largest = max(largest, size)
+                    if not safe_path(root / "originals", p).exists():
+                        missing += size
+                    if self.repair and not safe_path(root / "iPhone_Ready", p).exists():
+                        prepared += size
+                required = missing + prepared + (2 * largest if self.repair else 0)
+                self.result.emit((required, shutil.disk_usage(root).free, unknown))
             else:
                 self.export()
         except Exception as exc:
@@ -267,6 +292,8 @@ class Worker(QThread):
                                 if not stats.get(remote) or not hashes.get(remote):
                                     raise RuntimeError("Unable to read Android size or SHA-256")
                                 size, mtime = stats[remote]
+                                if size == 0:
+                                    raise RuntimeError("Source became empty after inventory; no media content")
                                 remote_hash = hashes[remote]
                                 target.parent.mkdir(parents=True, exist_ok=True)
                                 if target.exists():
@@ -333,7 +360,13 @@ class Window(QWidget):
         self.groups = {}
         self.stats = {}
         self.leaves = []
+        self.folder_totals = {}
         self.worker = None
+        self.pending_export = None
+        self.selection_timer = QTimer(self)
+        self.selection_timer.setSingleShot(True)
+        self.selection_timer.setInterval(80)
+        self.selection_timer.timeout.connect(self.selection_summary)
         layout = QVBoxLayout(self)
         self.status = QLabel("Connect your Samsung via USB and authorize debugging.")
         layout.addWidget(self.status)
@@ -353,15 +386,15 @@ class Window(QWidget):
         layout.addWidget(self.search)
         self.tree.setHeaderLabels(["Android folder / category", "Photos", "Videos", "Total files", "Size"])
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.tree.itemChanged.connect(self.selection_summary)
+        self.tree.itemChanged.connect(self.schedule_summary)
         layout.addWidget(self.tree, 1)
         self.repair = QCheckBox("Create separate iPhone-ready copies and recover missing metadata")
         self.repair.setChecked(True)
-        self.repair.toggled.connect(self.selection_summary)
+        self.repair.toggled.connect(self.schedule_summary)
         layout.addWidget(self.repair)
         destination_row = QHBoxLayout()
         self.destination = QLineEdit(str(ROOT / "exports"))
-        self.destination.textChanged.connect(self.selection_summary)
+        self.destination.textChanged.connect(self.schedule_summary)
         destination_row.addWidget(self.destination)
         browse = QPushButton("Browse destination")
         browse.clicked.connect(self.browse_destination)
@@ -389,12 +422,20 @@ class Window(QWidget):
         layout.addWidget(self.logs)
 
     def select(self, state):
-        for i in range(self.tree.topLevelItemCount()):
-            self.tree.topLevelItem(i).setCheckState(0, state)
-        self.selection_summary()
+        self.tree.blockSignals(True)
+        try:
+            for i in range(self.tree.topLevelItemCount()):
+                self.tree.topLevelItem(i).setCheckState(0, state)
+        finally:
+            self.tree.blockSignals(False)
+        self.schedule_summary()
+
+    def schedule_summary(self, *args):
+        self.selection_timer.start()
 
     def launch(self, worker, callback):
         self.worker = worker
+        self.preflight_data = None
         self.scan_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.cancel.setEnabled(True)
@@ -420,6 +461,12 @@ class Window(QWidget):
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
         self.selection_summary()
+        if self.worker.job == "preflight":
+            if self.preflight_data is not None and not self.worker.isInterruptionRequested():
+                QTimer.singleShot(0, self.confirm_preflight)
+            else:
+                self.pending_export = None
+                self.live.setText("Preflight stopped")
 
     def error(self, message):
         self.logs.appendPlainText(message)
@@ -440,9 +487,14 @@ class Window(QWidget):
     def selection_summary(self, *args):
         if not hasattr(self, "summary"):
             return
-        selected = self.selected_paths()
-        size = sum(self.stats[p][0] for p in selected if self.stats.get(p))
-        unknown = sum(not self.stats.get(p) for p in selected)
+        count = videos = size = unknown = 0
+        for item in self.leaves:
+            if item.checkState(0) == Qt.CheckState.Checked:
+                n, v, s, u = self.folder_totals[item.data(0, Qt.ItemDataRole.UserRole)]
+                count += n
+                videos += v
+                size += s
+                unknown += u
         required = size * (2 if self.repair.isChecked() else 1)
         try:
             base = Path(self.destination.text()).expanduser().resolve()
@@ -452,8 +504,7 @@ class Window(QWidget):
             available = gib(free)
         except OSError:
             available = "unknown"
-        videos = sum(PurePosixPath(p).suffix.lower() in VIDEO for p in selected)
-        self.summary.setText(f"Selected: {len(selected):,} files ({len(selected)-videos:,} photos / {videos:,} videos) | Media: {gib(size)} | Fresh export estimate: {gib(required)} plus working space | PC free: {available} | Unknown sizes: {unknown:,}")
+        self.summary.setText(f"Selected: {count:,} files ({count-videos:,} photos / {videos:,} videos) | Media: {gib(size)} | Fresh export estimate: {gib(required)} plus working space | PC free: {available} | Unknown sizes: {unknown:,}")
 
     def filter_folders(self, text):
         query = text.casefold().strip()
@@ -473,6 +524,7 @@ class Window(QWidget):
         self.serial, model, self.groups, self.stats = result
         self.tree.blockSignals(True)
         self.leaves = []
+        self.folder_totals = {}
         self.tree.clear()
         categories = defaultdict(list)
         for folder, files in self.groups.items():
@@ -487,6 +539,10 @@ class Window(QWidget):
             parent.setFlags(parent.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
             self.tree.addTopLevelItem(parent)
             for folder, files in entries:
+                self.folder_totals[folder] = (len(files),
+                    sum(PurePosixPath(p).suffix.lower() in VIDEO for p in files),
+                    sum(self.stats[p][0] for p in files if self.stats.get(p)),
+                    sum(not self.stats.get(p) for p in files))
                 child = QTreeWidgetItem(labels(folder, files))
                 child.setData(0, Qt.ItemDataRole.UserRole, folder)
                 parent.addChild(child)
@@ -519,33 +575,29 @@ class Window(QWidget):
         if Path(dest).resolve().is_relative_to(ROOT) and not Path(dest).resolve().is_relative_to(ROOT / "exports"):
             QMessageBox.warning(self, "Privacy", "Choose a directory outside the repository or inside exports.")
             return
-        try:
-            Path(dest).mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self.error(str(exc))
+        self.pending_export = (self.serial, selected, dest, self.repair.isChecked())
+        self.bar.setRange(0, 0)
+        self.live.setText("Checking existing files and available storage...")
+        self.launch(Worker("preflight", *self.pending_export), self.preflight_result)
+
+    def preflight_result(self, result):
+        # The worker may still be finishing when its result signal arrives.
+        self.preflight_data = result
+
+    def confirm_preflight(self):
+        required, free, unknown = self.preflight_data
+        serial, selected, dest, repair = self.pending_export
+        self.pending_export = None
+        if required > free:
+            QMessageBox.warning(self, "Insufficient space", f"Estimated additional space: {gib(required)}; available: {gib(free)}.")
             return
-        originals = Path(dest) / "originals"
-        ready = Path(dest) / "iPhone_Ready"
-        try:
-            missing = sum(self.stats[p][0] for p in selected if self.stats.get(p)
-                          and not safe_path(originals, p).exists())
-            prepared = sum(self.stats[p][0] for p in selected if self.stats.get(p)
-                           and not safe_path(ready, p).exists()) if self.repair.isChecked() else 0
-            largest = max((self.stats[p][0] for p in selected if self.stats.get(p)), default=0)
-            required = missing + prepared + (2 * largest if self.repair.isChecked() else 0)
-            free = shutil.disk_usage(dest).free
-            if required > free:
-                QMessageBox.warning(self, "Insufficient space", f"Estimated additional space: {gib(required)}; available: {gib(free)}.")
-                return
-        except Exception as exc:
-            self.error(str(exc))
-            return
-        if QMessageBox.question(self, "Confirm export", f"Export {len(selected):,} files to:\n{dest}\n\nEstimated additional space: {gib(required)}. Existing originals will be verified, not overwritten. Continue?") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, "Confirm export", f"Export {len(selected):,} files to:\n{dest}\n\nEstimated additional space: {gib(required)}. Unknown sizes: {unknown}. Existing originals will be verified, not overwritten. Continue?") != QMessageBox.StandardButton.Yes:
+            self.live.setText("Export cancelled")
             return
         self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
         self.bar.setRange(0, len(selected))
         self.bar.setValue(0)
-        self.launch(Worker("export", self.serial, selected, dest, self.repair.isChecked()), self.export_finished)
+        self.launch(Worker("export", serial, selected, dest, repair), self.export_finished)
 
     def export_finished(self, message):
         self.logs.appendPlainText(str(message))
