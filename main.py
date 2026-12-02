@@ -415,7 +415,7 @@ class Worker(QThread):
                                     try:
                                         row, warning = future.result()
                                         if row[8]:
-                                            cache.save_prepared(self.serial, remote, row[3], row[8], sha256(Path(row[8])), row[5], row[6], row[7])
+                                            cache.save_prepared(self.serial, remote, row[3] + ":" + str(stats[remote][1]), row[8], sha256(Path(row[8])), row[5], row[6], row[7])
                                         record(row, warning)
                                     except Exception as exc:
                                         failure(remote, target, exc)
@@ -439,11 +439,27 @@ class Worker(QThread):
                                         claimed[key] = remote
                                         target.parent.mkdir(parents=True, exist_ok=True)
                                         if target.exists():
-                                            if target.stat().st_size != size or sha256(target) != digest:
+                                            local_digest = sha256(target)
+                                            if local_digest != digest and self.reuse_hashes:
+                                                fresh_digest = remote_hashes(adb, self.serial, [remote]).get(remote)
+                                                fresh_stat = remote_stats(adb, self.serial, [remote]).get(remote)
+                                                if fresh_stat == stats[remote] and fresh_digest:
+                                                    digest = fresh_digest
+                                                    cache.put(self.serial, remote, fresh_stat, digest)
+                                            if target.stat().st_size != size or local_digest != digest:
                                                 raise RuntimeError("Existing original differs; use another export directory")
                                         else:
                                             temp = pulled.get(remote)
-                                            if temp is None or temp.stat().st_size != size or sha256(temp) != digest:
+                                            if temp is None or temp.stat().st_size != size:
+                                                raise RuntimeError("Pull failed or size mismatch; retry export")
+                                            local_digest = sha256(temp)
+                                            if local_digest != digest and self.reuse_hashes:
+                                                fresh_digest = remote_hashes(adb, self.serial, [remote]).get(remote)
+                                                fresh_stat = remote_stats(adb, self.serial, [remote]).get(remote)
+                                                if fresh_stat == stats[remote] and fresh_digest:
+                                                    digest = fresh_digest
+                                                    cache.put(self.serial, remote, fresh_stat, digest)
+                                            if local_digest != digest:
                                                 raise RuntimeError("Pull failed or SHA-256 mismatch; retry export")
                                             temp.replace(target)
                                             transferred += size
@@ -465,7 +481,7 @@ class Worker(QThread):
                                                 drain()
                                                 if shutil.disk_usage(root).free < size * 2:
                                                     raise RuntimeError("Insufficient space for prepared copy")
-                                            saved = cache.prepared(self.serial, remote, digest)
+                                            saved = cache.prepared(self.serial, remote, digest + ":" + str(mtime))
                                             if saved and saved[0] == str(output) and output.is_file() and sha256(output) == saved[1]:
                                                 reused += 1
                                                 record([remote, str(target), size, digest, duplicate if duplicate != remote else "",
@@ -488,6 +504,7 @@ class Worker(QThread):
             helpers.close()
             cache.close()
         self.log.emit(f"Hash cache hits: {hits:,}; verified prepared copies reused: {reused:,}")
+        self.metrics.emit(f"{done:,}/{total:,} | {hits:,} cached hashes | {reused:,} prepared copies reused | {errors} errors | {warnings} warnings")
         self.progress.emit(done, total)
         self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {done-errors:,} without errors; {errors} errors; {warnings} warnings. Report: {report}")
 
@@ -605,7 +622,7 @@ class Window(QWidget):
         transfer.setContentsMargins(12, 10, 12, 10)
         transfer.setSpacing(8)
         transfer.addWidget(label("02   Export settings", "section"))
-        self.repair = QCheckBox("Recover missing capture dates")
+        self.repair = QCheckBox("Prepare iPhone copies and recover dates")
         self.repair.setToolTip("Create separate iPhone-ready copies, retaining the original backup.")
         self.repair.setChecked(True)
         self.repair.toggled.connect(self.schedule_summary)
@@ -613,7 +630,7 @@ class Window(QWidget):
         transfer.addWidget(label("Parallel metadata workers", "muted"))
         self.worker_count = QComboBox()
         for count in (1, 2, 4, 8, 16):
-            self.worker_count.addItem(str(count) + (" (recommended)" if count == 4 else ""), count)
+            self.worker_count.addItem(str(count) + (" (recommended)" if count == 8 else " (experimental)" if count == 16 else ""), count)
         self.worker_count.setCurrentIndex(3)
         self.worker_count.setToolTip("All worker counts retain full SHA-256 and metadata verification.")
         transfer.addWidget(self.worker_count)
@@ -639,7 +656,7 @@ class Window(QWidget):
         self.export_button.setEnabled(False)
         actions.addWidget(self.export_button)
         self.cancel = button("Stop safely", "stop", self.stop, "danger")
-        self.cancel.setToolTip("The active operation or batch may finish before stopping.")
+        self.cancel.setToolTip("Stops scheduling new work and saves completed results.")
         self.cancel.setEnabled(False)
         actions.addWidget(self.cancel)
         self.hash_button = button("Preload SHA-256 index", "shield", self.start_hash)
@@ -669,6 +686,7 @@ class Window(QWidget):
         activity_header.addWidget(copy_log)
         layout.addLayout(activity_header)
         self.live = label("Idle", "muted")
+        self.live.setWordWrap(True)
         layout.addWidget(self.live)
         self.bar = QProgressBar()
         self.bar.setRange(0, 100)
