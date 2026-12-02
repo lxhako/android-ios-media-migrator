@@ -15,10 +15,12 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from PySide6.QtCore import QThread, Signal, Qt, QTimer
+from PySide6.QtCore import QThread, Signal, Qt, QTimer, QSize
+from PySide6.QtGui import QFont, QPalette, QColor
+from appearance import STYLE, icon, stat_card, CATEGORY_ICONS
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView)
+    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView, QFrame)
 
 ROOT = Path(__file__).resolve().parent
 ADB = ROOT / "tools/platform-tools/adb.exe"
@@ -367,59 +369,141 @@ class Window(QWidget):
         self.selection_timer.setSingleShot(True)
         self.selection_timer.setInterval(80)
         self.selection_timer.timeout.connect(self.selection_summary)
+        self.setWindowIcon(icon("phone"))
+        self.setMinimumSize(900, 680)
         layout = QVBoxLayout(self)
-        self.status = QLabel("Connect your Samsung via USB and authorize debugging.")
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+
+        def label(text, name):
+            widget = QLabel(text)
+            widget.setObjectName(name)
+            return widget
+
+        def button(text, symbol, slot, name=""):
+            widget = QPushButton(icon(symbol), text)
+            widget.setIconSize(QSize(18, 18))
+            if name:
+                widget.setObjectName(name)
+            widget.clicked.connect(slot)
+            return widget
+
+        header = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(icon("phone", "#83afff", 42).pixmap(42, 42))
+        header.addWidget(logo)
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        heading.addWidget(label("Android Media Migrator", "heading"))
+        heading.addWidget(label("Local media backup  /  Historical date recovery", "muted"))
+        header.addLayout(heading, 1)
+        header.addWidget(label("LOCAL  |  READ-ONLY ANDROID ACCESS", "device"))
+        layout.addLayout(header)
+
+        self.status = label("Connect your Samsung via USB and authorize debugging.", "device")
         layout.addWidget(self.status)
-        buttons = QHBoxLayout()
-        self.scan_button = QPushButton("Scan Android")
-        self.scan_button.clicked.connect(self.start_scan)
-        buttons.addWidget(self.scan_button)
-        for label, state in [("Select all", Qt.CheckState.Checked), ("Clear selection", Qt.CheckState.Unchecked)]:
-            button = QPushButton(label)
-            button.clicked.connect(lambda checked=False, s=state: self.select(s))
-            buttons.addWidget(button)
-        layout.addLayout(buttons)
-        self.tree = QTreeWidget()
+        cards = QHBoxLayout()
+        self.card_values = {}
+        for key, title, symbol in [
+            ("photos", "Selected photos", "image"),
+            ("videos", "Selected videos", "video"),
+            ("size", "Selected media", "folder"),
+            ("free", "PC free space", "disk"),
+        ]:
+            card, value = stat_card(title, symbol)
+            self.card_values[key] = value
+            cards.addWidget(card, 1)
+        layout.addLayout(cards)
+
+        library_header = QHBoxLayout()
+        library_header.addWidget(label("01   Media library", "section"))
+        library_header.addStretch()
+        self.scan_button = button("Scan Android", "scan", self.start_scan, "primary")
+        library_header.addWidget(self.scan_button)
+        self.selection_buttons = []
+        for title, symbol, state in [
+            ("Select all", "check", Qt.CheckState.Checked),
+            ("Clear selection", "clear", Qt.CheckState.Unchecked),
+        ]:
+            control = button(title, symbol, lambda checked=False, s=state: self.select(s))
+            library_header.addWidget(control)
+            self.selection_buttons.append(control)
+        layout.addLayout(library_header)
+
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Filter folders (e.g. Tumblr, Camera, WhatsApp)")
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("Search albums or apps...")
+        self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(self.filter_folders)
         layout.addWidget(self.search)
-        self.tree.setHeaderLabels(["Android folder / category", "Photos", "Videos", "Total files", "Size"])
+
+        self.tree = QTreeWidget()
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setIconSize(QSize(20, 20))
+        self.tree.setIndentation(22)
+        self.tree.setHeaderLabels(["Album / Android folder", "Photos", "Videos", "Total files", "Size"])
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in range(1, 5):
+            self.tree.header().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.itemChanged.connect(self.schedule_summary)
         layout.addWidget(self.tree, 1)
-        self.repair = QCheckBox("Create separate iPhone-ready copies and recover missing metadata")
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+        transfer = QVBoxLayout(panel)
+        transfer.setContentsMargins(15, 12, 15, 12)
+        transfer.setSpacing(8)
+        transfer.addWidget(label("02   Export settings", "section"))
+        self.repair = QCheckBox("Create iPhone-ready copies and recover missing capture dates")
         self.repair.setChecked(True)
         self.repair.toggled.connect(self.schedule_summary)
-        layout.addWidget(self.repair)
+        transfer.addWidget(self.repair)
+        transfer.addWidget(label("Destination", "muted"))
         destination_row = QHBoxLayout()
         self.destination = QLineEdit(str(ROOT / "exports"))
         self.destination.textChanged.connect(self.schedule_summary)
-        destination_row.addWidget(self.destination)
-        browse = QPushButton("Browse destination")
-        browse.clicked.connect(self.browse_destination)
-        destination_row.addWidget(browse)
-        layout.addLayout(destination_row)
-        self.summary = QLabel("Scan Android to calculate storage requirements.")
+        destination_row.addWidget(self.destination, 1)
+        self.browse = button("Browse", "folder", self.browse_destination)
+        destination_row.addWidget(self.browse)
+        transfer.addLayout(destination_row)
+        self.summary = label("Scan Android to calculate storage requirements.", "muted")
         self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
-        self.export_button = QPushButton("Export selected folders")
-        self.export_button.clicked.connect(self.start_export)
+        transfer.addWidget(self.summary)
+        actions = QHBoxLayout()
+        self.export_button = button("Export selected folders", "download", self.start_export, "primary")
         self.export_button.setEnabled(False)
-        layout.addWidget(self.export_button)
-        self.cancel = QPushButton("Stop safely (current batch may finish first)")
+        actions.addWidget(self.export_button, 2)
+        self.cancel = button("Stop safely", "stop", self.stop, "danger")
+        self.cancel.setToolTip("The active operation or batch may finish before stopping.")
         self.cancel.setEnabled(False)
-        self.cancel.clicked.connect(self.stop)
-        layout.addWidget(self.cancel)
-        self.live = QLabel("Idle")
+        actions.addWidget(self.cancel, 1)
+        self.open_button = button("Open exports", "folder", self.open_exports)
+        actions.addWidget(self.open_button, 1)
+        transfer.addLayout(actions)
+        layout.addWidget(panel)
+
+        layout.addWidget(label("03   Transfer activity", "section"))
+        self.live = label("Idle", "muted")
         layout.addWidget(self.live)
         self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
         layout.addWidget(self.bar)
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
         self.logs.setMaximumBlockCount(3000)
-        self.logs.setMaximumHeight(140)
+        self.logs.setMaximumHeight(110)
+        self.logs.setPlaceholderText("Scan and export activity will appear here.")
         layout.addWidget(self.logs)
+        self.selection_summary()
+
+    def open_exports(self):
+        path = Path(self.destination.text()).expanduser() / "Samsung_Media"
+        if path.is_dir():
+            os.startfile(str(path.resolve()))
+        else:
+            QMessageBox.information(self, "Exports", "No export folder exists at this destination yet.")
 
     def select(self, state):
         self.tree.blockSignals(True)
@@ -442,6 +526,9 @@ class Window(QWidget):
         self.repair.setEnabled(False)
         self.destination.setEnabled(False)
         self.tree.setEnabled(False)
+        self.browse.setEnabled(False)
+        for control in self.selection_buttons:
+            control.setEnabled(False)
         worker.log.connect(self.logs.appendPlainText)
         worker.progress.connect(self.update_progress)
         worker.metrics.connect(self.live.setText)
@@ -457,6 +544,9 @@ class Window(QWidget):
         self.tree.setEnabled(True)
         self.repair.setEnabled(True)
         self.destination.setEnabled(True)
+        self.browse.setEnabled(True)
+        for control in self.selection_buttons:
+            control.setEnabled(True)
         if self.bar.maximum() == 0:
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
@@ -504,6 +594,10 @@ class Window(QWidget):
             available = gib(free)
         except OSError:
             available = "unknown"
+        self.card_values["photos"].setText(f"{count-videos:,}")
+        self.card_values["videos"].setText(f"{videos:,}")
+        self.card_values["size"].setText(gib(size))
+        self.card_values["free"].setText(available)
         self.summary.setText(f"Selected: {count:,} files ({count-videos:,} photos / {videos:,} videos) | Media: {gib(size)} | Fresh export estimate: {gib(required)} plus working space | PC free: {available} | Unknown sizes: {unknown:,}")
 
     def filter_folders(self, text):
@@ -536,6 +630,11 @@ class Window(QWidget):
             return [name, f"{len(files)-videos:,}", f"{videos:,}", f"{len(files):,}", gib(size) + (" + unknown" if unknown else "")]
         for name, entries in sorted(categories.items()):
             parent = QTreeWidgetItem(labels(name, [p for _, files in entries for p in files]))
+            symbol, color = CATEGORY_ICONS.get(name, ("folder", "#9aaac1"))
+            parent.setIcon(0, icon(symbol, color))
+            font = parent.font(0)
+            font.setBold(True)
+            parent.setFont(0, font)
             parent.setFlags(parent.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
             self.tree.addTopLevelItem(parent)
             for folder, files in entries:
@@ -544,6 +643,7 @@ class Window(QWidget):
                     sum(self.stats[p][0] for p in files if self.stats.get(p)),
                     sum(not self.stats.get(p) for p in files))
                 child = QTreeWidgetItem(labels(folder, files))
+                child.setIcon(0, icon("folder", "#8e9eb6"))
                 child.setData(0, Qt.ItemDataRole.UserRole, folder)
                 parent.addChild(child)
                 child.setCheckState(0, Qt.CheckState.Checked)
@@ -616,6 +716,12 @@ class Window(QWidget):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    palette = app.palette()
+    palette.setColor(QPalette.ColorRole.Highlight, QColor("#376fd4"))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    app.setPalette(palette)
     if not ADB.is_file() or not EXIF.is_file():
         QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
         sys.exit(1)
