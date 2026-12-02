@@ -94,7 +94,7 @@ def filename_date(name):
     return None, ""
 
 def metadata(path, mtime):
-    data = json.loads(run([EXIF, "-j", "-G1", "-DateTimeOriginal", "-CreateDate",
+    data = json.loads(run([EXIF, "-j", "-G1", "-api", "QuickTimeUTC=1", "-DateTimeOriginal", "-CreateDate",
                           "-CreationDate", "-DateCreated", path]).decode("utf-8"))[0]
     for key in ("ExifIFD:DateTimeOriginal", "XMP-exif:DateTimeOriginal", "Keys:CreationDate",
                 "QuickTime:CreateDate", "ExifIFD:CreateDate", "XMP-xmp:CreateDate",
@@ -117,16 +117,31 @@ def metadata(path, mtime):
         source = "Android modification time (estimated)"
     return d.strftime("%Y:%m:%d %H:%M:%S"), source, False
 
+def set_prepared_times(path, value):
+    # Use the historical capture/estimated date for the prepared copy only.
+    # Preserve an explicit offset when provided; otherwise use Windows local time.
+    text = value[:10].replace(":", "-") + value[10:]
+    try:
+        stamp = datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        stamp = datetime.strptime(value[:19], "%Y:%m:%d %H:%M:%S").timestamp()
+    os.utime(path, (stamp, stamp))
+    if os.name == "nt":
+        run([EXIF, "-FileCreateDate=" + value, path])
+
 def prepare(path, value):
     ext = path.suffix.lower()
     if ext in WRITABLE_VIDEO:
-        args = ["-QuickTime:CreateDate=" + value, "-Keys:CreationDate=" + value]
+        args = ["-api", "QuickTimeUTC=1", "-QuickTime:CreateDate=" + value, "-Keys:CreationDate=" + value]
     elif ext in {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".tif", ".tiff"}:
         args = ["-EXIF:DateTimeOriginal=" + value, "-EXIF:CreateDate=" + value]
     else:
         return "unsupported metadata format"
     run([EXIF, "-overwrite_original", "-P", *args, path])
-    return "metadata written (estimated)"
+    actual, source, embedded = metadata(path, path.stat().st_mtime)
+    if not embedded or actual[:19] != value[:19]:
+        raise RuntimeError("Recovered capture date could not be verified: " + actual)
+    return "metadata written and verified (estimated)"
 
 class Worker(QThread):
     result = Signal(object)
@@ -205,7 +220,7 @@ class Worker(QThread):
                         shutil.copy2(target, output)
                         if not embedded:
                             status += "; " + prepare(output, value)
-                        os.utime(output, (mtime, mtime))
+                        set_prepared_times(output, value)
                     writer.writerow([remote, str(target), size, digest, duplicate if duplicate != remote else "", value, source, status])
                 except Exception as exc:
                     errors += 1
