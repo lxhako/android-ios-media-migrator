@@ -30,7 +30,7 @@ WRITABLE_VIDEO = {".mp4", ".mov", ".m4v", ".3gp"}
 def run(args, timeout=180):
     p = subprocess.run([str(x) for x in args], capture_output=True, timeout=timeout)
     if p.returncode:
-        raise RuntimeError(p.stderr.decode("utf-8", "replace") or p.stdout.decode("utf-8", "replace"))
+        raise RuntimeError(f"Exit {p.returncode}: " + (p.stderr.decode("utf-8", "replace").strip() or p.stdout.decode("utf-8", "replace").strip() or "No diagnostic output"))
     return p.stdout
 
 def adb(serial, *args, timeout=180):
@@ -98,8 +98,14 @@ def filename_date(name):
     return None, ""
 
 def metadata(path, mtime, et):
-    data = et.execute_json("-G1", "-api", "QuickTimeUTC=1", "-DateTimeOriginal",
-                           "-CreateDate", "-CreationDate", "-DateCreated", "-OffsetTimeOriginal", path)[0]
+    args = ["-G1", "-api", "QuickTimeUTC=1", "-DateTimeOriginal",
+            "-CreateDate", "-CreationDate", "-DateCreated", "-OffsetTimeOriginal", path]
+    try:
+        data = et.execute_json(*args)[0]
+    except Exception:
+        data = json.loads(run([EXIF, "-j", *args]).decode("utf-8"))[0]
+    if data.get("Error") or data.get("ExifTool:Error"):
+        raise RuntimeError(str(data.get("Error") or data.get("ExifTool:Error")))
     for key in ("ExifIFD:DateTimeOriginal", "EXIF:DateTimeOriginal", "XMP-exif:DateTimeOriginal", "XMP:DateTimeOriginal", "Keys:CreationDate",
                 "QuickTime:CreateDate", "ExifIFD:CreateDate", "EXIF:CreateDate", "XMP-xmp:CreateDate",
                 "XMP-photoshop:DateCreated"):
@@ -140,7 +146,10 @@ def set_prepared_times(path, value, et):
         stamp = datetime.strptime(value[:19], "%Y:%m:%d %H:%M:%S").timestamp()
     os.utime(path, (stamp, stamp))
     if os.name == "nt":
-        et.execute("-FileCreateDate=" + value, path)
+        try:
+            et.execute("-FileCreateDate=" + value, path)
+        except Exception:
+            run([EXIF, "-FileCreateDate=" + value, path])
 
 def prepare(path, value, et):
     ext = path.suffix.lower()
@@ -150,7 +159,10 @@ def prepare(path, value, et):
         args = ["-EXIF:DateTimeOriginal=" + value, "-EXIF:CreateDate=" + value]
     else:
         return "unsupported metadata format"
-    et.execute("-overwrite_original", "-P", *args, path)
+    try:
+        et.execute("-overwrite_original", "-P", *args, path)
+    except Exception:
+        run([EXIF, "-overwrite_original", "-P", *args, path])
     # Verify the actual written tag, not a filename/filesystem fallback.
     tag = "Keys:CreationDate" if ext in WRITABLE_VIDEO else "ExifIFD:DateTimeOriginal"
     read_args = ["-j", "-G1", "-api", "QuickTimeUTC=1",
@@ -267,6 +279,8 @@ class Worker(QThread):
                                                 warnings += 1
                                         set_prepared_times(prepared, value, et)
                                         prepared.replace(output)
+                                    except Exception as exc:
+                                        raise RuntimeError("Prepared copy failed: " + str(exc)) from exc
                                     finally:
                                         prepared.unlink(missing_ok=True)
                                 writer.writerow([remote, str(target), size, remote_hash, duplicate if duplicate != remote else "", value, source, status])
@@ -282,7 +296,7 @@ class Worker(QThread):
                             self.metrics.emit(f"{done:,}/{total:,} | {transferred/1024**2/elapsed:.2f} MiB/s effective copy | ETA {eta/60:.1f} min | {errors} errors | {warnings} warnings")
                 if self.isInterruptionRequested():
                     break
-        self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {errors} errors; {warnings} warnings. Report: {report}")
+        self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {done-errors:,} without errors; {errors} errors; {warnings} warnings. Report: {report}")
 
 class Window(QWidget):
     def __init__(self):
