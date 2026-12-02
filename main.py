@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit)
+    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView)
 
 ROOT = Path(__file__).resolve().parent
 ADB = ROOT / "tools/platform-tools/adb.exe"
@@ -278,9 +278,11 @@ class Window(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Android Media Migrator")
-        self.resize(960, 680)
+        self.resize(1200, 800)
         self.serial = None
         self.groups = {}
+        self.stats = {}
+        self.leaves = []
         self.worker = None
         layout = QVBoxLayout(self)
         self.status = QLabel("Connect your Samsung via USB and authorize debugging.")
@@ -295,46 +297,63 @@ class Window(QWidget):
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Android folder", "Media files"])
-        self.tree.setColumnWidth(0, 700)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter folders (e.g. Tumblr, Camera, WhatsApp)")
+        self.search.textChanged.connect(self.filter_folders)
+        layout.addWidget(self.search)
+        self.tree.setHeaderLabels(["Android folder / category", "Photos", "Videos", "Total files", "Size"])
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.itemChanged.connect(self.selection_summary)
         layout.addWidget(self.tree, 1)
         self.repair = QCheckBox("Create separate iPhone-ready copies and recover missing metadata")
-        self.repair.setChecked(False)
+        self.repair.setChecked(True)
+        self.repair.toggled.connect(self.selection_summary)
         layout.addWidget(self.repair)
         destination_row = QHBoxLayout()
         self.destination = QLineEdit(str(ROOT / "exports"))
+        self.destination.textChanged.connect(self.selection_summary)
         destination_row.addWidget(self.destination)
         browse = QPushButton("Browse destination")
         browse.clicked.connect(self.browse_destination)
         destination_row.addWidget(browse)
         layout.addLayout(destination_row)
+        self.summary = QLabel("Scan Android to calculate storage requirements.")
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
         self.export_button = QPushButton("Export selected folders")
         self.export_button.clicked.connect(self.start_export)
         self.export_button.setEnabled(False)
         layout.addWidget(self.export_button)
-        self.cancel = QPushButton("Stop after current file")
+        self.cancel = QPushButton("Stop safely (current batch may finish first)")
         self.cancel.setEnabled(False)
         self.cancel.clicked.connect(self.stop)
         layout.addWidget(self.cancel)
+        self.live = QLabel("Idle")
+        layout.addWidget(self.live)
         self.bar = QProgressBar()
         layout.addWidget(self.bar)
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
+        self.logs.setMaximumBlockCount(3000)
         self.logs.setMaximumHeight(140)
         layout.addWidget(self.logs)
 
     def select(self, state):
         for i in range(self.tree.topLevelItemCount()):
             self.tree.topLevelItem(i).setCheckState(0, state)
+        self.selection_summary()
 
     def launch(self, worker, callback):
         self.worker = worker
         self.scan_button.setEnabled(False)
         self.export_button.setEnabled(False)
-        self.cancel.setEnabled(worker.job == "export")
+        self.cancel.setEnabled(True)
+        self.repair.setEnabled(False)
+        self.destination.setEnabled(False)
         self.tree.setEnabled(False)
         worker.log.connect(self.logs.appendPlainText)
         worker.progress.connect(self.update_progress)
+        worker.metrics.connect(self.live.setText)
         worker.result.connect(callback)
         worker.failed.connect(self.error)
         worker.finished.connect(self.idle)
@@ -345,6 +364,12 @@ class Window(QWidget):
         self.export_button.setEnabled(bool(self.groups))
         self.cancel.setEnabled(False)
         self.tree.setEnabled(True)
+        self.repair.setEnabled(True)
+        self.destination.setEnabled(True)
+        if self.bar.maximum() == 0:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(0)
+        self.selection_summary()
 
     def error(self, message):
         self.logs.appendPlainText(message)
@@ -358,16 +383,73 @@ class Window(QWidget):
         self.bar.setRange(0, 0)
         self.launch(Worker("scan"), self.scanned)
 
+    def selected_paths(self):
+        return [p for item in self.leaves if item.checkState(0) == Qt.CheckState.Checked
+                for p in self.groups[item.data(0, Qt.ItemDataRole.UserRole)]]
+
+    def selection_summary(self, *args):
+        if not hasattr(self, "summary"):
+            return
+        selected = self.selected_paths()
+        size = sum(self.stats[p][0] for p in selected if self.stats.get(p))
+        unknown = sum(not self.stats.get(p) for p in selected)
+        required = size * (2 if self.repair.isChecked() else 1)
+        try:
+            base = Path(self.destination.text()).expanduser().resolve()
+            while not base.exists() and base != base.parent:
+                base = base.parent
+            free = shutil.disk_usage(base).free
+            available = gib(free)
+        except OSError:
+            available = "unknown"
+        videos = sum(PurePosixPath(p).suffix.lower() in VIDEO for p in selected)
+        self.summary.setText(f"Selected: {len(selected):,} files ({len(selected)-videos:,} photos / {videos:,} videos) | Media: {gib(size)} | Fresh export estimate: {gib(required)} plus working space | PC free: {available} | Unknown sizes: {unknown:,}")
+
+    def filter_folders(self, text):
+        query = text.casefold().strip()
+        for i in range(self.tree.topLevelItemCount()):
+            parent = self.tree.topLevelItem(i)
+            any_visible = False
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                visible = not query or query in child.text(0).casefold() or query in parent.text(0).casefold()
+                child.setHidden(not visible)
+                any_visible |= visible
+            parent.setHidden(not any_visible)
+            if query and any_visible:
+                parent.setExpanded(True)
+
     def scanned(self, result):
-        self.serial, model, self.groups = result
+        self.serial, model, self.groups, self.stats = result
+        self.tree.blockSignals(True)
+        self.leaves = []
         self.tree.clear()
+        categories = defaultdict(list)
         for folder, files in self.groups.items():
-            item = QTreeWidgetItem([folder, str(len(files))])
-            item.setCheckState(0, Qt.CheckState.Checked)
-            self.tree.addTopLevelItem(item)
+            categories[category(folder)].append((folder, files))
+        def labels(name, files):
+            videos = sum(PurePosixPath(p).suffix.lower() in VIDEO for p in files)
+            size = sum(self.stats[p][0] for p in files if self.stats.get(p))
+            unknown = sum(not self.stats.get(p) for p in files)
+            return [name, f"{len(files)-videos:,}", f"{videos:,}", f"{len(files):,}", gib(size) + (" + unknown" if unknown else "")]
+        for name, entries in sorted(categories.items()):
+            parent = QTreeWidgetItem(labels(name, [p for _, files in entries for p in files]))
+            parent.setFlags(parent.flags() | Qt.ItemFlag.ItemIsAutoTristate | Qt.ItemFlag.ItemIsUserCheckable)
+            self.tree.addTopLevelItem(parent)
+            for folder, files in entries:
+                child = QTreeWidgetItem(labels(folder, files))
+                child.setData(0, Qt.ItemDataRole.UserRole, folder)
+                parent.addChild(child)
+                child.setCheckState(0, Qt.CheckState.Checked)
+                self.leaves.append(child)
+            parent.setCheckState(0, Qt.CheckState.Checked)
+        self.tree.blockSignals(False)
         self.status.setText(f"{model} | {sum(map(len, self.groups.values())):,} media files | {len(self.groups)} folders")
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
+        self.live.setText("Inventory ready")
+        self.filter_folders(self.search.text())
+        self.selection_summary()
 
     def browse_destination(self):
         dest = QFileDialog.getExistingDirectory(self, "Choose export directory", self.destination.text())
@@ -375,11 +457,7 @@ class Window(QWidget):
             self.destination.setText(dest)
 
     def start_export(self):
-        selected = []
-        for i in range(self.tree.topLevelItemCount()):
-            item = self.tree.topLevelItem(i)
-            if item.checkState(0) == Qt.CheckState.Checked:
-                selected.extend(self.groups[item.text(0)])
+        selected = self.selected_paths()
         if not selected:
             QMessageBox.warning(self, "Selection", "Select at least one folder.")
             return
@@ -395,6 +473,24 @@ class Window(QWidget):
             Path(dest).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self.error(str(exc))
+            return
+        originals = Path(dest) / "originals"
+        ready = Path(dest) / "iPhone_Ready"
+        try:
+            missing = sum(self.stats[p][0] for p in selected if self.stats.get(p)
+                          and not safe_path(originals, p).exists())
+            prepared = sum(self.stats[p][0] for p in selected if self.stats.get(p)
+                           and not safe_path(ready, p).exists()) if self.repair.isChecked() else 0
+            largest = max((self.stats[p][0] for p in selected if self.stats.get(p)), default=0)
+            required = missing + prepared + (2 * largest if self.repair.isChecked() else 0)
+            free = shutil.disk_usage(dest).free
+            if required > free:
+                QMessageBox.warning(self, "Insufficient space", f"Estimated additional space: {gib(required)}; available: {gib(free)}.")
+                return
+        except Exception as exc:
+            self.error(str(exc))
+            return
+        if QMessageBox.question(self, "Confirm export", f"Export {len(selected):,} files to:\n{dest}\n\nEstimated additional space: {gib(required)}. Existing originals will be verified, not overwritten. Continue?") != QMessageBox.StandardButton.Yes:
             return
         self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
         self.bar.setRange(0, len(selected))
