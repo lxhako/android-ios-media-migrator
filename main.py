@@ -100,15 +100,15 @@ def filename_date(name):
 def metadata(path, mtime, et):
     data = et.execute_json("-G1", "-api", "QuickTimeUTC=1", "-DateTimeOriginal",
                            "-CreateDate", "-CreationDate", "-DateCreated", "-OffsetTimeOriginal", path)[0]
-    for key in ("ExifIFD:DateTimeOriginal", "XMP-exif:DateTimeOriginal", "Keys:CreationDate",
-                "QuickTime:CreateDate", "ExifIFD:CreateDate", "XMP-xmp:CreateDate",
+    for key in ("ExifIFD:DateTimeOriginal", "EXIF:DateTimeOriginal", "XMP-exif:DateTimeOriginal", "XMP:DateTimeOriginal", "Keys:CreationDate",
+                "QuickTime:CreateDate", "ExifIFD:CreateDate", "EXIF:CreateDate", "XMP-xmp:CreateDate",
                 "XMP-photoshop:DateCreated"):
         value = str(data.get(key, ""))
         try:
             d = datetime.strptime(value[:19], "%Y:%m:%d %H:%M:%S")
             if 1900 <= d.year <= datetime.now().year:
-                if key == "ExifIFD:DateTimeOriginal" and len(value) == 19:
-                    value += str(data.get("ExifIFD:OffsetTimeOriginal", ""))
+                if key in {"ExifIFD:DateTimeOriginal", "EXIF:DateTimeOriginal"} and len(value) == 19:
+                    value += str(data.get("ExifIFD:OffsetTimeOriginal", data.get("EXIF:OffsetTimeOriginal", "")))
                 return value, key, True
         except ValueError:
             pass
@@ -151,9 +151,19 @@ def prepare(path, value, et):
     else:
         return "unsupported metadata format"
     et.execute("-overwrite_original", "-P", *args, path)
-    actual, source, embedded = metadata(path, path.stat().st_mtime, et)
-    if not embedded or actual[:19] != value[:19]:
-        raise RuntimeError("Recovered capture date could not be verified: " + actual)
+    # Verify the actual written tag, not a filename/filesystem fallback.
+    tag = "Keys:CreationDate" if ext in WRITABLE_VIDEO else "ExifIFD:DateTimeOriginal"
+    read_args = ["-j", "-G1", "-api", "QuickTimeUTC=1",
+                 "-CreationDate", "-DateTimeOriginal", path]
+    data = json.loads(run([EXIF, *read_args]).decode("utf-8"))[0]
+    actual = str(data.get(tag, ""))
+    if actual[:19] != value[:19]:
+        # Retry with the standalone invocation used in the successful JPEG pilot.
+        run([EXIF, "-overwrite_original", "-P", *args, path])
+        data = json.loads(run([EXIF, *read_args]).decode("utf-8"))[0]
+        actual = str(data.get(tag, ""))
+    if actual[:19] != value[:19]:
+        raise RuntimeError(f"Recovered {tag} verification failed: expected {value}, read {actual or 'missing'}")
     return "metadata written and verified (estimated)"
 
 class Worker(QThread):
@@ -201,7 +211,7 @@ class Worker(QThread):
         by_folder = defaultdict(list)
         for path in self.files:
             by_folder[str(PurePosixPath(path).parent)].append(path)
-        with ExifToolHelper(executable=str(EXIF)) as et, report.open("w", encoding="utf-8-sig", newline="") as stream:
+        with ExifToolHelper(executable=str(EXIF), common_args=[]) as et, report.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["android_path","local_path","bytes","sha256","duplicate_of","date","date_source","status"])
             for folder, paths in by_folder.items():
