@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Private media and local tools
+/tools/
+/exports/
+/backups/
+/reports/
+/output/
+*.sqlite*
