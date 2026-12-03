@@ -1,0 +1,161 @@
+"""LocalSend v2 sender. Acknowledgement is not proof of Photos import."""
+import argparse
+import hashlib
+import http.client
+import ipaddress
+import json
+import mimetypes
+import sqlite3
+import ssl
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlencode
+from datetime import datetime, timezone
+
+EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".mp4", ".mov", ".m4v"}
+INFO = {"alias":"Android Media Migrator","version":"2.0","deviceModel":"Windows","deviceType":"desktop","fingerprint":uuid.uuid4().hex,"port":53317,"protocol":"https","download":False}
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def request(ip, port, endpoint, payload=None, file=None, fingerprint=None):
+    ctx = ssl._create_unverified_context()
+    conn = http.client.HTTPSConnection(ip, port, timeout=180, context=ctx)
+    try:
+        conn.connect()
+        actual = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+        if fingerprint and actual != fingerprint:
+            raise RuntimeError("Receiver certificate changed")
+        if file is not None:
+            with file.open("rb") as stream:
+                conn.request("POST", endpoint, body=stream, headers={"Content-Type":"application/octet-stream","Content-Length":str(file.stat().st_size)})
+                response = conn.getresponse()
+                body = response.read()
+        else:
+            body = json.dumps(payload or {}).encode()
+            conn.request("POST", endpoint, body=body, headers={"Content-Type":"application/json"})
+            response = conn.getresponse()
+            body = response.read()
+        if not 200 <= response.status < 300:
+            raise RuntimeError(f"HTTP {response.status}: {body[:300]!r}")
+        return json.loads(body) if body else {}, actual
+    finally:
+        conn.close()
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--root", type=Path, default=Path(__file__).parent / "exports/Samsung_Media/iPhone_Ready")
+    p.add_argument("--ip", required=True)
+    p.add_argument("--port", type=int, default=53317)
+    p.add_argument("--batch", type=int, default=100)
+    p.add_argument("--limit", type=int, default=10, help="0 means entire selection")
+    p.add_argument("--exclude-whatsapp", action="store_true")
+    p.add_argument("--exclude-folder", action="append", default=[], help="Exclude any matching directory name")
+    p.add_argument("--deduplicate", action="store_true")
+    p.add_argument("--pin")
+    args = p.parse_args()
+    address = ipaddress.ip_address(args.ip)
+    if address.version != 4 or not address.is_private or address.is_loopback or address.is_link_local:
+        p.error("Use your iPhone private IPv4 address on your trusted LAN")
+    if not 1 <= args.batch <= 500 or args.limit < 0:
+        p.error("Invalid batch or limit")
+    root = args.root.resolve(strict=True)
+    if not root.is_dir():
+        p.error("Root must be a directory")
+    excluded = {x.casefold() for x in args.exclude_folder}
+    if args.exclude_whatsapp:
+        excluded.update({"whatsapp","com.whatsapp","com.whatsapp.w4b"})
+    files = []
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in EXT:
+            continue
+        if not path.resolve().is_relative_to(root):
+            continue
+        parts = path.relative_to(root).parts[:-1]
+        if any(x.casefold() in excluded for x in parts):
+            continue
+        if args.exclude_whatsapp and any("whatsapp" in x.casefold() for x in parts):
+            continue
+        if path.stat().st_size:
+            files.append(path)
+    files.sort()
+    print(f"Found {len(files):,} supported files; {sum(x.stat().st_size for x in files)/1024**3:.2f} GiB")
+    base = "/api/localsend/v2/"
+    receiver, fp = request(args.ip,args.port,base+"register",INFO)
+    print("Receiver:", receiver.get("alias"), receiver.get("deviceModel"), "certificate:", fp)
+    if receiver.get("deviceType") != "mobile":
+        raise SystemExit("Expected a mobile receiver")
+    if input("Confirm this is your iPhone on your trusted network (yes): ").strip().lower() != "yes":
+        return
+    db = sqlite3.connect(Path(__file__).parent / "exports/Samsung_Media/iphone_transfer.sqlite3")
+    db.execute("CREATE TABLE IF NOT EXISTS transfers (receiver TEXT, path TEXT, digest TEXT, status TEXT, updated TEXT, PRIMARY KEY(receiver,path,digest))")
+    db.commit()
+    pending = []
+    seen = set()
+    for path in files:
+        h = digest(path)
+        key = str(path.resolve())
+        old = db.execute("SELECT status FROM transfers WHERE receiver=? AND path=? AND digest=?", (fp,key,h)).fetchone()
+        if old:
+            continue
+        if args.deduplicate:
+            if h in seen or db.execute("SELECT 1 FROM transfers WHERE receiver=? AND digest=? AND status='acknowledged'",(fp,h)).fetchone():
+                continue
+            seen.add(h)
+        pending.append((path,h))
+        if args.limit and len(pending) >= args.limit:
+            break
+    print(f"Selected {len(pending):,} pending files. GIFs and unsupported formats excluded.")
+    print("Previously acknowledged and uncertain uploads are skipped. Manual LocalSend imports are not tracked.")
+    if not pending or input("Type SEND to begin: ").strip() != "SEND":
+        db.close()
+        return
+    def mark(path,h,status):
+        db.execute("INSERT OR REPLACE INTO transfers VALUES(?,?,?,?,?)",(fp,str(path.resolve()),h,status,datetime.now(timezone.utc).isoformat()))
+        db.commit()
+    count = 0
+    transferred = 0
+    started = time.monotonic()
+    try:
+        for i in range(0,len(pending),args.batch):
+            batch = {uuid.uuid4().hex: item for item in pending[i:i+args.batch]}
+            metadata = {}
+            for fid,(path,h) in batch.items():
+                stat = path.stat()
+                metadata[fid] = {"id":fid,"fileName":path.name,"size":stat.st_size,"fileType":mimetypes.guess_type(path.name)[0] or {".heic":"image/heic",".heif":"image/heif"}.get(path.suffix.lower(),"application/octet-stream"),"sha256":h,"metadata":{"modified":datetime.fromtimestamp(stat.st_mtime,timezone.utc).isoformat()}}
+            endpoint = base+"prepare-upload"
+            if args.pin:
+                endpoint += "?"+urlencode({"pin":args.pin})
+            reply,_ = request(args.ip,args.port,endpoint,{"info":INFO,"files":metadata},fingerprint=fp)
+            session = reply.get("sessionId")
+            tokens = reply.get("files",{})
+            if not session or set(tokens)!=set(batch):
+                if session:
+                    request(args.ip,args.port,base+"cancel?"+urlencode({"sessionId":session}),fingerprint=fp)
+                raise RuntimeError("Batch not fully accepted; stopped without sending this batch")
+            try:
+                for fid,(path,h) in batch.items():
+                    if digest(path)!=h:
+                        raise RuntimeError("Source changed during scan")
+                    mark(path,h,"uncertain")
+                    request(args.ip,args.port,base+"upload?"+urlencode({"sessionId":session,"fileId":fid,"token":tokens[fid]}),file=path,fingerprint=fp)
+                    mark(path,h,"acknowledged")
+                    count+=1
+                    transferred+=path.stat().st_size
+                    rate=transferred/max(time.monotonic()-started,.001)/1024**2
+                    print(f"{count}/{len(pending)} | {rate:.2f} MiB/s | {path.name}",flush=True)
+            except BaseException:
+                try:
+                    request(args.ip,args.port,base+"cancel?"+urlencode({"sessionId":session}),fingerprint=fp)
+                except Exception:
+                    pass
+                raise
+            time.sleep(2)
+    finally:
+        print(f"Acknowledged {count} files this run. Verify in Apple Photos.")
+        db.close()
+
+if __name__ == "__main__":
+    main()
