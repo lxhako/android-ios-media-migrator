@@ -53,7 +53,7 @@ def device():
         raise RuntimeError("Connect exactly one authorized Android device.")
     return ready[0]
 
-def read_device_health(serial=None):
+def read_device_health(serial=None, include_details=False):
     serial = serial or device()
     raw = adb(serial, "shell", "dumpsys battery", timeout=8).decode("utf-8", "replace")
     fields = {}
@@ -62,19 +62,38 @@ def read_device_health(serial=None):
             key, value = line.strip().split(":", 1)
             fields[key.lower()] = value.strip()
     from battery_policy import parse_battery
-    return parse_battery(fields)
+    health = parse_battery(fields)
+    health["serial"] = serial
+    if include_details:
+        try:
+            raw = adb(serial, "shell", "getprop", timeout=10).decode("utf-8", "replace")
+            props = dict(re.findall(r"^\[([^\]]+)\]: \[(.*)\]$", raw, re.MULTILINE))
+            health["model"] = props.get("ro.product.model", "Android device")
+            health["manufacturer"] = props.get("ro.product.manufacturer", "")
+            health["android"] = props.get("ro.build.version.release", "Unknown")
+        except Exception:
+            pass
+        try:
+            raw = adb(serial, "shell", "df -k /storage/emulated/0", timeout=10).decode("utf-8", "replace")
+            columns = raw.strip().splitlines()[-1].split()
+            health["storage_total"] = int(columns[1]) * 1024
+            health["storage_free"] = int(columns[3]) * 1024
+        except (ValueError, IndexError, RuntimeError, subprocess.TimeoutExpired):
+            pass
+    return health
 
 class HealthProbe(QThread):
     result = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, serial=None):
+    def __init__(self, serial=None, include_details=False):
         super().__init__()
         self.serial = serial
+        self.include_details = include_details
 
     def run(self):
         try:
-            self.result.emit(read_device_health(self.serial))
+            self.result.emit(read_device_health(self.serial, self.include_details))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -556,7 +575,7 @@ class Worker(QThread):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.1")
+        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.2")
         self.resize(1200, 800)
         self.serial = None
         self.groups = {}
@@ -583,6 +602,7 @@ class Window(QWidget):
         self.health_probe = None
         self.health_action = None
         self.health = None
+        self.device_details = {}
         self.low_alerted = False
         self.health_dialog = None
         self.health_timer = QTimer(self)
@@ -631,7 +651,7 @@ class Window(QWidget):
             ("Choose media", "gallery"),
             ("Export settings", "settings"),
             ("Transfer", "migration"),
-            ("Verify & finish", "report"),
+            ("Verify and finish", "report"),
         ]
         self.step_labels = []
         for number, (name, symbol) in enumerate(self.steps, 1):
@@ -667,9 +687,22 @@ class Window(QWidget):
             return content
 
         connect_layout = page("Connect your Android device", "Start by discovering your media library.", "phone")
-        connect_layout.addStretch(1)
         self.status = label("Connect your Samsung via USB and authorize debugging.", "device")
         connect_layout.addWidget(self.status)
+        readiness = QHBoxLayout()
+        self.device_cards = {}
+        for key, title, symbol in [
+            ("model", "Device model", "phone"),
+            ("android", "Android version", "settings"),
+            ("storage", "Phone free storage", "disk"),
+            ("temperature", "Battery temperature", "thermometer"),
+        ]:
+            card, value = stat_card(title, symbol)
+            value.setText("Unknown")
+            value.setStyleSheet("font-size: 19px;")
+            self.device_cards[key] = value
+            readiness.addWidget(card, 1)
+        connect_layout.addLayout(readiness)
         self.health_status = label("Battery: checking device...")
         connect_layout.addWidget(self.health_status)
         self.battery_bar = QProgressBar()
@@ -680,7 +713,8 @@ class Window(QWidget):
         connect_layout.addWidget(label("Recommended starting charge: 50%. Starting at 10% or below is blocked. Scanning is still available."))
         self.health_button = button("Check device health", "shield", self.poll_health)
         connect_layout.addWidget(self.health_button)
-        connect_layout.addWidget(label("1. Connect the phone with a USB data cable.\n2. Enable USB debugging and accept the authorization prompt.\n3. Keep the phone connected during migration."))
+        self.connection_help = label("1. Connect the phone with a USB data cable.\n2. Enable USB debugging and accept the authorization prompt.\n3. Keep the phone connected during migration.")
+        connect_layout.addWidget(self.connection_help)
         self.scan_button = button("Scan Android device", "scan", self.start_scan, "primary")
         connect_layout.addWidget(self.scan_button)
         connect_layout.addStretch(2)
@@ -783,6 +817,15 @@ class Window(QWidget):
         transfer_layout = page("Transfer your media", "Review the selection and start the verified export.", "migration")
         self.transfer_summary = label("", "section")
         transfer_layout.addWidget(self.transfer_summary)
+        monitor = QHBoxLayout()
+        self.monitor_cards = {}
+        for key, title, symbol in [("progress", "Files processed", "gallery"), ("rate", "Files per second", "activity"), ("eta", "Estimated remaining", "clock"), ("storage", "PC free space", "disk")]:
+            card, value = stat_card(title, symbol)
+            value.setText("Waiting")
+            value.setStyleSheet("font-size: 19px;")
+            self.monitor_cards[key] = value
+            monitor.addWidget(card, 1)
+        transfer_layout.addLayout(monitor)
         self.export_button = button("Start export / resume", "download", self.start_export, "primary")
         self.cancel = button("Stop safely", "stop", self.stop, "danger")
         self.cancel.setToolTip("Stops scheduling new work and saves completed results.")
@@ -852,7 +895,7 @@ class Window(QWidget):
             return
         if self.busy and self.worker and self.worker.job == "report":
             return
-        self.health_probe = HealthProbe(self.serial if self.scan_valid else None)
+        self.health_probe = HealthProbe(self.serial if self.scan_valid else None, not self.device_details and not self.busy and self.health_action is None)
         self.health_probe.result.connect(self.health_received)
         self.health_probe.failed.connect(self.health_failed)
         self.health_probe.finished.connect(self.health_probe_finished)
@@ -868,6 +911,11 @@ class Window(QWidget):
 
     def health_failed(self, message):
         self.health = None
+        self.device_details = {}
+        for value in self.device_cards.values():
+            value.setText("Unknown")
+        self.status.setText("Device connection unavailable")
+        self.connection_help.show()
         self.battery_bar.hide()
         self.health_status.setText("Battery unavailable. Connect and authorize your phone.")
         self.live_health.setText("Device battery unavailable")
@@ -878,10 +926,28 @@ class Window(QWidget):
 
     def health_received(self, health):
         self.health = health
+        if self.device_details.get("serial") != health["serial"]:
+            self.device_details = {}
+        self.device_details.update({k: v for k, v in health.items() if k not in {"level", "power", "temperature"}})
+        details = self.device_details
+        model = details.get("model", "Android device")
+        maker = details.get("manufacturer", "")
+        self.status.setText(f"{maker.title()} {model} | USB debugging authorized" if maker else f"{model} | USB debugging authorized")
+        self.connection_help.hide()
+        self.device_cards["model"].setText(model)
+        self.device_cards["android"].setText(details.get("android", "Unknown"))
+        self.device_cards["storage"].setText(gib(details["storage_free"]) if "storage_free" in details else "Unknown")
+        if "storage_total" in details:
+            self.device_cards["storage"].setToolTip("Total: " + gib(details["storage_total"]))
         level = health["level"]
         state = health["power"]
         temp = health["temperature"]
-        temperature = f" | Battery temperature: {temp:.1f} C" if temp is not None else ""
+        temperature = f" | Battery temperature: {temp:.1f} °C" if temp is not None else ""
+        temperature_color = "#9aaac1" if temp is None else "#ff9292" if temp >= 45 else "#e5b967" if temp >= 40 else "#8eddb7"
+        self.device_cards["temperature"].setText(f"{temp:.1f} °C" if temp is not None else "Unknown")
+        self.device_cards["temperature"].setStyleSheet("font-size: 19px; color: " + temperature_color)
+        self.device_cards["temperature"].setToolTip("Informational thresholds: warm at 40°C, high at 45°C. No automatic stop.")
+        self.update_storage_monitor()
         message = f"Battery: {level}% | {state}{temperature}"
         from battery_policy import start_policy
         policy = start_policy(level)
@@ -1059,7 +1125,7 @@ class Window(QWidget):
             control.setEnabled(False)
         worker.log.connect(self.logs.appendPlainText)
         worker.progress.connect(self.update_progress)
-        worker.metrics.connect(self.live.setText)
+        worker.metrics.connect(self.update_metrics)
         worker.result.connect(callback)
         worker.failed.connect(self.error)
         worker.finished.connect(self.idle)
@@ -1098,9 +1164,30 @@ class Window(QWidget):
         self.logs.appendPlainText(message)
         QMessageBox.warning(self, "Error", message)
 
+    def update_storage_monitor(self):
+        try:
+            base = Path(self.destination.text()).expanduser().resolve()
+            while not base.exists() and base != base.parent:
+                base = base.parent
+            self.monitor_cards["storage"].setText(gib(shutil.disk_usage(base).free))
+        except OSError:
+            self.monitor_cards["storage"].setText("Unknown")
+
+    def update_metrics(self, message):
+        self.live.setText(message)
+        if self.worker and self.worker.job == "export":
+            rate = re.search(r"([0-9.]+) files/s", message)
+            eta = re.search(r"ETA ([^|]+)", message)
+            if rate:
+                self.monitor_cards["rate"].setText(rate.group(1))
+            if eta:
+                self.monitor_cards["eta"].setText(eta.group(1).strip())
+
     def update_progress(self, current, total):
         self.bar.setRange(0, total)
         self.bar.setValue(current)
+        if self.worker and self.worker.job == "export":
+            self.monitor_cards["progress"].setText(f"{current:,}/{total:,}")
 
     def start_scan(self):
         self.scan_valid = False
@@ -1242,10 +1329,16 @@ class Window(QWidget):
         self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
         self.bar.setRange(0, len(selected))
         self.bar.setValue(0)
+        self.monitor_cards["progress"].setText(f"0/{len(selected):,}")
+        self.monitor_cards["rate"].setText("Waiting")
+        self.monitor_cards["eta"].setText("Calculating")
         self.require_battery(lambda: self.launch(Worker("export", serial, selected, dest, repair, self.worker_count.currentData(), self.cached_hashes.isChecked()), self.export_finished))
 
     def export_finished(self, message):
         self.last_export = str(message)
+        self.monitor_cards["eta"].setText("Finished" if self.last_export.startswith("Finished") else "Stopped")
+        self.monitor_cards["rate"].setText("Idle")
+        self.update_storage_monitor()
         self.transfer_result.setText(self.last_export)
         self.finish_result.setText(self.last_export)
         self.logs.appendPlainText(str(message))
@@ -1280,7 +1373,7 @@ if __name__ == "__main__":
     if not ADB.is_file() or not EXIF.is_file():
         QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
         sys.exit(1)
-    print("Launching Migration Wizard 2.1 from:", Path(__file__).resolve(), flush=True)
+    print("Launching Migration Wizard 2.2 from:", Path(__file__).resolve(), flush=True)
     window = Window()
     window.show()
     sys.exit(app.exec())
