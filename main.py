@@ -602,8 +602,11 @@ class Window(QWidget):
         ]
         self.step_labels = []
         for number, (name, symbol) in enumerate(self.steps, 1):
-            step = QLabel()
+            step = QPushButton(icon(symbol), f"{number:02d}   {name}")
+            step.setIconSize(QSize(21, 21))
             step.setMinimumHeight(48)
+            step.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            step.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             self.step_labels.append(step)
             rail_layout.addWidget(step)
         rail_layout.addStretch(1)
@@ -811,10 +814,11 @@ class Window(QWidget):
         for i, (name, symbol) in enumerate(self.steps):
             step = self.step_labels[i]
             step.setText(f"{i+1:02d}   {name}")
+            step.setIcon(icon("complete" if i < index else symbol, "#8eddb7" if i < index else "#93b9ff"))
             step.setStyleSheet(
-                "padding: 10px; border-radius: 8px; font-weight: 600; "
+                "text-align: left; padding: 10px; border: 0; border-radius: 8px; font-weight: 600; "
                 + ("background: #29466b; color: #ffffff;" if i == index else
-                   "color: #8eddb7;" if i < index else "color: #9aaac1;"))
+                   "background: transparent; color: #8eddb7;" if i < index else "background: transparent; color: #9aaac1;"))
         self.step_count.setText(f"Step {index+1} of {len(self.steps)}")
         selected = any(item.checkState(0) == Qt.CheckState.Checked for item in self.leaves)
         self.back_button.setEnabled(not self.busy and index > 0)
