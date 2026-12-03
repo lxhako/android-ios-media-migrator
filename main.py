@@ -556,7 +556,7 @@ class Worker(QThread):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.0")
+        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.1")
         self.resize(1200, 800)
         self.serial = None
         self.groups = {}
@@ -894,9 +894,9 @@ class Window(QWidget):
         self.health_status.setStyleSheet("color: " + color)
         self.live_health.setStyleSheet("color: " + color)
         action = self.health_action
-        self.health_action = None
-        self.refresh_navigation()
         if action is not None:
+            self.health_action = None
+            self.refresh_navigation()
             if policy == "block":
                 QMessageBox.warning(self, "Battery too low", f"Battery is {level}%. Charge above 10% before starting. At least 50% is recommended.")
                 return
@@ -908,7 +908,7 @@ class Window(QWidget):
             return
         if level > 10:
             self.low_alerted = False
-        if self.busy and self.worker and self.worker.job in {"export", "hash"} and level <= 10 and not self.low_alerted and not self.worker.isInterruptionRequested():
+        if self.busy and self.worker and self.worker.job in {"export", "hash"} and level <= 10 and not self.low_alerted and self.health_dialog is None and not self.worker.isInterruptionRequested():
             self.low_alerted = True
             active = self.worker
             self.logs.appendPlainText(f"Critical battery: {level}%. User decision requested.")
@@ -1280,7 +1280,7 @@ if __name__ == "__main__":
     if not ADB.is_file() or not EXIF.is_file():
         QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
         sys.exit(1)
-    print("Launching Migration Wizard 2.0 from:", Path(__file__).resolve(), flush=True)
+    print("Launching Migration Wizard 2.1 from:", Path(__file__).resolve(), flush=True)
     window = Window()
     window.show()
     sys.exit(app.exec())
