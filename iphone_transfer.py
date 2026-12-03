@@ -9,6 +9,8 @@ import sqlite3
 import ssl
 import time
 import uuid
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlencode
 from datetime import datetime, timezone, timedelta
@@ -49,9 +51,7 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 def request(ip, port, endpoint, payload=None, file=None, fingerprint=None):
-    ctx = ssl._create_unverified_context()
-    cert_path, key_path = client_identity()
-    ctx.load_cert_chain(str(cert_path), str(key_path))
+    ctx = TLS_CONTEXT
     conn = http.client.HTTPSConnection(ip, port, timeout=180, context=ctx)
     try:
         conn.connect()
@@ -85,12 +85,23 @@ def main():
     p.add_argument("--exclude-folder", action="append", default=[], help="Exclude any matching directory name")
     p.add_argument("--deduplicate", action="store_true")
     p.add_argument("--pin")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--yes", action="store_true", help="Skip prompts only with pinned receiver certificate")
+    p.add_argument("--receiver-fingerprint")
     args = p.parse_args()
     address = ipaddress.ip_address(args.ip)
     if address.version != 4 or not address.is_private or address.is_loopback or address.is_link_local:
         p.error("Use your iPhone private IPv4 address on your trusted LAN")
     if not 1 <= args.batch <= 500 or args.limit < 0:
         p.error("Invalid batch or limit")
+    if not 1 <= args.workers <= 8:
+        p.error("Workers must be between 1 and 8")
+    if args.yes and not args.receiver_fingerprint:
+        p.error("--yes requires --receiver-fingerprint")
+    global TLS_CONTEXT
+    cert_path, key_path = client_identity()
+    TLS_CONTEXT = ssl._create_unverified_context()
+    TLS_CONTEXT.load_cert_chain(str(cert_path), str(key_path))
     root = args.root.resolve(strict=True)
     if not root.is_dir():
         p.error("Root must be a directory")
@@ -114,22 +125,24 @@ def main():
     print(f"Found {len(files):,} supported files; {sum(x.stat().st_size for x in files)/1024**3:.2f} GiB")
     base = "/api/localsend/v2/"
     client_identity()
-    receiver, fp = request(args.ip,args.port,base+"register",INFO)
+    receiver, fp = request(args.ip,args.port,base+"register",INFO,fingerprint=args.receiver_fingerprint.lower() if args.receiver_fingerprint else None)
     advertised = str(receiver.get("fingerprint") or "").lower()
     if advertised and advertised != fp:
         raise RuntimeError("Receiver fingerprint does not match TLS certificate")
     print("Receiver:", receiver.get("alias"), receiver.get("deviceModel"), "certificate:", fp)
     if receiver.get("deviceType") != "mobile":
         raise SystemExit("Expected a mobile receiver")
-    if input("Confirm this is your iPhone on your trusted network (yes): ").strip().lower() != "yes":
+    if not args.yes and input("Confirm this is your iPhone on your trusted network (yes): ").strip().lower() != "yes":
         return
     db = sqlite3.connect(Path(__file__).parent / "exports/Samsung_Media/iphone_transfer.sqlite3")
     db.execute("CREATE TABLE IF NOT EXISTS transfers (receiver TEXT, path TEXT, digest TEXT, status TEXT, updated TEXT, PRIMARY KEY(receiver,path,digest))")
     db.commit()
     pending = []
     seen = set()
-    for path in files:
+    for index, path in enumerate(files, 1):
         h = digest(path)
+        if index % 1000 == 0:
+            print(f"Indexed {index:,}/{len(files):,}", flush=True)
         key = str(path.resolve())
         old = db.execute("SELECT status FROM transfers WHERE receiver=? AND path=? AND digest=?", (fp,key,h)).fetchone()
         if old:
@@ -143,7 +156,7 @@ def main():
             break
     print(f"Selected {len(pending):,} pending files. GIFs and unsupported formats excluded.")
     print("Previously acknowledged and uncertain uploads are skipped. Manual LocalSend imports are not tracked.")
-    if not pending or input("Type SEND to begin: ").strip() != "SEND":
+    if not pending or (not args.yes and input("Type SEND to begin: ").strip() != "SEND"):
         db.close()
         return
     def mark(path,h,status):
@@ -152,6 +165,8 @@ def main():
     count = 0
     transferred = 0
     started = time.monotonic()
+    total_bytes = sum(path.stat().st_size for path,h in pending)
+    print(f"Uploading with {args.workers} parallel workers", flush=True)
     try:
         for i in range(0,len(pending),args.batch):
             batch = {uuid.uuid4().hex: item for item in pending[i:i+args.batch]}
@@ -170,23 +185,57 @@ def main():
                     request(args.ip,args.port,base+"cancel?"+urlencode({"sessionId":session}),fingerprint=fp)
                 raise RuntimeError("Batch not fully accepted; stopped without sending this batch")
             try:
-                for fid,(path,h) in batch.items():
-                    if digest(path)!=h:
+                # The main thread alone writes SQLite. Reserve only actively scheduled files.
+                def upload(fid, path, h):
+                    if digest(path) != h:
                         raise RuntimeError("Source changed during scan")
-                    mark(path,h,"uncertain")
                     request(args.ip,args.port,base+"upload?"+urlencode({"sessionId":session,"fileId":fid,"token":tokens[fid]}),file=path,fingerprint=fp)
-                    mark(path,h,"acknowledged")
-                    count+=1
-                    transferred+=path.stat().st_size
-                    rate=transferred/max(time.monotonic()-started,.001)/1024**2
-                    print(f"{count}/{len(pending)} | {rate:.2f} MiB/s | {path.name}",flush=True)
+                    return path.stat().st_size
+                from concurrent.futures import wait, FIRST_COMPLETED
+                with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                    items = iter(batch.items())
+                    active = {}
+                    error = None
+                    def schedule():
+                        try:
+                            fid,(path,h) = next(items)
+                        except StopIteration:
+                            return
+                        mark(path,h,"uncertain")
+                        active[pool.submit(upload,fid,path,h)] = (path,h)
+                    for _ in range(args.workers):
+                        schedule()
+                    while active:
+                        done,_ = wait(active,return_when=FIRST_COMPLETED)
+                        for future in done:
+                            path,h = active.pop(future)
+                            try:
+                                size = future.result()
+                            except Exception as exc:
+                                error = exc
+                                print(f"Uncertain: {path.name}: {exc}",flush=True)
+                                continue
+                            mark(path,h,"acknowledged")
+                            count += 1
+                            transferred += size
+                            rate = transferred/max(time.monotonic()-started,.001)/1024**2
+                            eta = (total_bytes-transferred)/max(rate*1024**2,1)/60
+                            print(f"{count}/{len(pending)} | {rate:.2f} MiB/s | ETA {eta:.1f} min | {path.name}",flush=True)
+                        if error is None:
+                            while len(active) < args.workers:
+                                before = len(active)
+                                schedule()
+                                if len(active)==before:
+                                    break
+                    if error is not None:
+                        raise error
             except BaseException:
                 try:
                     request(args.ip,args.port,base+"cancel?"+urlencode({"sessionId":session}),fingerprint=fp)
                 except Exception:
                     pass
                 raise
-            time.sleep(2)
+            time.sleep(1)
     finally:
         print(f"Acknowledged {count} files this run. Verify in Apple Photos.")
         db.close()
