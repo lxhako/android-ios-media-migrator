@@ -50,11 +50,24 @@ def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
+class PreUploadConnectionError(RuntimeError):
+    """Connection failed before any HTTP request was sent."""
+
 def request(ip, port, endpoint, payload=None, file=None, fingerprint=None):
     ctx = TLS_CONTEXT
-    conn = http.client.HTTPSConnection(ip, port, timeout=180, context=ctx)
+    # Retrying the handshake is safe: no HTTP request or media bytes sent yet.
+    for attempt in range(4):
+        conn = http.client.HTTPSConnection(ip, port, timeout=180, context=ctx)
+        try:
+            conn.connect()
+            break
+        except (OSError, ssl.SSLError) as exc:
+            conn.close()
+            if isinstance(exc, ssl.SSLCertVerificationError) or attempt == 3:
+                raise PreUploadConnectionError(str(exc)) from exc
+            print(f"Connection handshake retry {attempt+1}/3", flush=True)
+            time.sleep(1.5 * (2 ** attempt))
     try:
-        conn.connect()
         actual = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
         if fingerprint and actual != fingerprint:
             raise RuntimeError("Receiver certificate changed")
@@ -85,7 +98,7 @@ def main():
     p.add_argument("--exclude-folder", action="append", default=[], help="Exclude any matching directory name")
     p.add_argument("--deduplicate", action="store_true")
     p.add_argument("--pin")
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=3)
     p.add_argument("--yes", action="store_true", help="Skip prompts only with pinned receiver certificate")
     p.add_argument("--receiver-fingerprint")
     args = p.parse_args()
@@ -213,7 +226,12 @@ def main():
                                 size = future.result()
                             except Exception as exc:
                                 error = exc
-                                print(f"Uncertain: {path.name}: {exc}",flush=True)
+                                if isinstance(exc, PreUploadConnectionError):
+                                    db.execute("DELETE FROM transfers WHERE receiver=? AND path=? AND digest=? AND status='uncertain'", (fp,str(path.resolve()),h))
+                                    db.commit()
+                                    print(f"Not sent; eligible next run: {path.name}: {exc}",flush=True)
+                                else:
+                                    print(f"Uncertain: {path.name}: {exc}",flush=True)
                                 continue
                             mark(path,h,"acknowledged")
                             count += 1
