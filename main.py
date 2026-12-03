@@ -531,7 +531,7 @@ class Worker(QThread):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Android Media Migrator")
+        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.0")
         self.resize(1200, 800)
         self.serial = None
         self.groups = {}
@@ -824,7 +824,7 @@ class Window(QWidget):
         self.back_button.setEnabled(not self.busy and index > 0)
         allowed = [self.scan_valid, selected, selected and bool(self.destination.text().strip()), bool(self.last_export), True][index]
         self.next_button.setEnabled(not self.busy and allowed)
-        self.next_button.setText("Close" if index == 4 else "Next")
+        self.next_button.setText("Close" if index == 4 else "Next: " + self.steps[index+1][0])
         self.export_button.setEnabled(not self.busy and self.scan_valid and selected)
         self.hash_button.setEnabled(not self.busy and self.scan_valid and selected)
         self.report_button.setEnabled(not self.busy)
@@ -1138,6 +1138,7 @@ if __name__ == "__main__":
     if not ADB.is_file() or not EXIF.is_file():
         QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
         sys.exit(1)
+    print("Launching Migration Wizard 2.0 from:", Path(__file__).resolve(), flush=True)
     window = Window()
     window.show()
     sys.exit(app.exec())
