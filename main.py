@@ -851,8 +851,14 @@ class Window(QWidget):
         finish_layout.addWidget(self.open_button)
         self.audit_button = button("Audit library and find exact duplicates", "shield", self.start_audit)
         self.history_button = button("Export history", "clock", self.start_history)
+        self.review_button = button("Review flagged media", "report", self.review_flagged)
+        self.audit_rows = []
+        self.failed_paths = []
+        self.retry_button = button("Retry failed files", "migration", self.retry_failed)
         finish_layout.addWidget(self.audit_button)
         finish_layout.addWidget(self.history_button)
+        finish_layout.addWidget(self.review_button)
+        finish_layout.addWidget(self.retry_button)
         self.audit_summary = label("Library audit has not been run.")
         finish_layout.addWidget(self.audit_summary)
         self.report_result = label("The CSV is saved beside originals and iPhone_Ready.")
@@ -1041,6 +1047,8 @@ class Window(QWidget):
         self.report_button.setEnabled(not self.busy)
         self.audit_button.setEnabled(not self.busy)
         self.history_button.setEnabled(not self.busy)
+        self.review_button.setEnabled(not self.busy and bool(self.audit_rows))
+        self.retry_button.setEnabled(not self.busy and bool(self.failed_paths) and self.scan_valid)
 
     def go_back(self):
         if not self.busy:
@@ -1115,10 +1123,24 @@ class Window(QWidget):
     def audit_finished(self, result):
         summary = (f"{result['files']:,} originals audited | {result['groups']:,} exact duplicate groups | "
                    f"{result['duplicates']:,} additional identical copies | {result['review']:,} records flagged for review")
+        self.audit_rows = result["audit_rows"]
         self.audit_summary.setText(summary)
         self.logs.appendPlainText(summary)
         self.live.setText("Library audit completed. No files deleted.")
         self.show_review("Exact duplicates (read-only)", ["SHA-256", "Bytes", "Group size", "Role", "Original"], result["duplicate_rows"])
+
+    def review_flagged(self):
+        rows = [r for r in self.audit_rows if not r[4].startswith("Common format") or r[6] != "Embedded"]
+        self.show_review("Media requiring review", ["Original", "Classification", "Date", "Confidence"], [[r[0], r[4], r[5], r[6]] for r in rows])
+
+    def retry_failed(self):
+        paths = set(self.selected_paths())
+        failed = [p for p in self.failed_paths if p in paths]
+        if not failed:
+            QMessageBox.information(self, "Retry", "No failed files in the current selection.")
+            return
+        self.show_page(3)
+        self.start_export(failed)
 
     def history_finished(self, rows):
         self.show_review("Export history", ["Report", "Rows", "Errors", "Metadata warnings"], rows)
@@ -1148,6 +1170,8 @@ class Window(QWidget):
             QMessageBox.information(self, "Exports", "No export folder exists at this destination yet.")
 
     def invalidate_export(self, *args):
+        self.audit_rows = []
+        self.failed_paths = []
         self.last_export = ""
         self.last_report = ""
         self.transfer_result.setText("Selection or settings changed. Start or resume export.")
@@ -1252,6 +1276,8 @@ class Window(QWidget):
             self.monitor_cards["progress"].setText(f"{current:,}/{total:,}")
 
     def start_scan(self):
+        self.audit_rows = []
+        self.failed_paths = []
         self.scan_valid = False
         self.last_export = ""
         self.last_report = ""
@@ -1356,8 +1382,8 @@ class Window(QWidget):
         if dest:
             self.destination.setText(dest)
 
-    def start_export(self):
-        selected = self.selected_paths()
+    def start_export(self, retry_paths=None):
+        selected = retry_paths if isinstance(retry_paths, list) else self.selected_paths()
         if not selected:
             QMessageBox.warning(self, "Selection", "Select at least one folder.")
             return
@@ -1398,6 +1424,13 @@ class Window(QWidget):
 
     def export_finished(self, message):
         self.last_export = str(message)
+        self.failed_paths = []
+        try:
+            report = Path(self.last_export.split("Report: ", 1)[1])
+            with report.open(encoding="utf-8-sig", newline="") as stream:
+                self.failed_paths = [row["android_path"] for row in csv.DictReader(stream) if row.get("status", "").startswith("ERROR:")]
+        except (IndexError, OSError, KeyError, csv.Error):
+            pass
         self.monitor_cards["eta"].setText("Finished" if self.last_export.startswith("Finished") else "Stopped")
         self.monitor_cards["rate"].setText("Idle")
         self.update_storage_monitor()
