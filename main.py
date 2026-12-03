@@ -147,7 +147,7 @@ def filename_date(name):
             pass
     return None, ""
 
-def metadata(path, mtime, et):
+def metadata(path, mtime, et, source_name=None):
     args = ["-G1", "-api", "QuickTimeUTC=1", "-DateTimeOriginal",
             "-CreateDate", "-CreationDate", "-DateCreated", "-OffsetTimeOriginal", path]
     try:
@@ -169,9 +169,10 @@ def metadata(path, mtime, et):
         except ValueError:
             pass
     # Recognize Unix millisecond names only when consistent with the Android date.
-    d, source = filename_date(path.name)
+    name = Path(source_name) if source_name is not None else path
+    d, source = filename_date(name.name)
     if not d:
-        epoch = re.fullmatch(r"(?:ae_)?(\d{13})", path.stem)
+        epoch = re.fullmatch(r"(?:ae_)?(\d{13})", name.stem)
         if epoch:
             candidate = int(epoch.group(1)) / 1000
             if abs(candidate - mtime) < 86400:
