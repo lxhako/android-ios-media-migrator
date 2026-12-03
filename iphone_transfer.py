@@ -11,10 +11,38 @@ import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlencode
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".mp4", ".mov", ".m4v"}
 INFO = {"alias":"Android Media Migrator","version":"2.0","deviceModel":"Windows","deviceType":"desktop","fingerprint":uuid.uuid4().hex,"port":53317,"protocol":"https","download":False}
+
+def client_identity():
+    directory = Path(__file__).parent / "exports" / "Samsung_Media" / ".localsend_identity"
+    directory.mkdir(parents=True, exist_ok=True)
+    cert_path = directory / "cert.pem"
+    key_path = directory / "key.pem"
+    if not cert_path.exists() and not key_path.exists():
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "LocalSend User")])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(days=1))
+                .not_valid_after(now + timedelta(days=3650))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+                .sign(key, hashes.SHA256()))
+        with key_path.open("xb") as stream:
+            stream.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        with cert_path.open("xb") as stream:
+            stream.write(cert.public_bytes(serialization.Encoding.PEM))
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    INFO["fingerprint"] = cert.fingerprint(hashes.SHA256()).hex().upper()
+    return cert_path, key_path
 
 def digest(path):
     with path.open("rb") as f:
@@ -22,6 +50,8 @@ def digest(path):
 
 def request(ip, port, endpoint, payload=None, file=None, fingerprint=None):
     ctx = ssl._create_unverified_context()
+    cert_path, key_path = client_identity()
+    ctx.load_cert_chain(str(cert_path), str(key_path))
     conn = http.client.HTTPSConnection(ip, port, timeout=180, context=ctx)
     try:
         conn.connect()
@@ -83,7 +113,11 @@ def main():
     files.sort()
     print(f"Found {len(files):,} supported files; {sum(x.stat().st_size for x in files)/1024**3:.2f} GiB")
     base = "/api/localsend/v2/"
+    client_identity()
     receiver, fp = request(args.ip,args.port,base+"register",INFO)
+    advertised = str(receiver.get("fingerprint") or "").lower()
+    if advertised and advertised != fp:
+        raise RuntimeError("Receiver fingerprint does not match TLS certificate")
     print("Receiver:", receiver.get("alias"), receiver.get("deviceModel"), "certificate:", fp)
     if receiver.get("deviceType") != "mobile":
         raise SystemExit("Expected a mobile receiver")
