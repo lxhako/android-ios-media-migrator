@@ -327,7 +327,7 @@ class Worker(QThread):
                         ExifToolHelper(executable=str(EXIF), common_args=["-charset", "FileName=UTF8"]))
             return local.et
 
-        def process(remote, target, size, mtime, digest, duplicate, output, suffix, staging):
+        def process(remote, target, size, mtime, digest, duplicate, output, suffix):
             status = "verified original"
             warning = 0
             et = helper()
@@ -337,7 +337,7 @@ class Worker(QThread):
                     status += f"; corrected extension to {suffix}"
                 output.parent.mkdir(parents=True, exist_ok=True)
                 # Independent working directory per file, preserving the real extension.
-                with tempfile.TemporaryDirectory(prefix="prepare_", dir=staging) as work:
+                with tempfile.TemporaryDirectory(prefix="prepare_", dir=root) as work:
                     prepared = Path(work) / ("prepared" + suffix)
                     try:
                         shutil.copy2(target, prepared)
@@ -365,7 +365,7 @@ class Worker(QThread):
                 elapsed = max(time.monotonic() - started, .001)
                 eta = elapsed / done * (total - done)
                 self.progress.emit(done, total)
-                self.metrics.emit(f"{done:,}/{total:,} | {transferred/1024**2/elapsed:.2f} MiB/s effective copy | ETA {eta/60:.1f} min | {errors} errors | {warnings} warnings")
+                self.metrics.emit(f"{done:,}/{total:,} | {transferred/1024**2/elapsed:.2f} MiB/s effective copy | {done/elapsed:.1f} files/s | ETA {eta/60:.1f} min | {errors} errors | {warnings} warnings")
 
         def failure(remote, target, exc):
             self.log.emit(f"Error: {remote}: {exc}")
@@ -375,6 +375,37 @@ class Worker(QThread):
         claimed = {}
         cache = Cache(root / "media_cache.db")
         hits = reused = 0
+        jobs = {}
+        reserved = 0
+
+        def drain(mode="all"):
+            nonlocal reserved
+            if not jobs:
+                return
+            if mode == "all":
+                finished = list(jobs)
+            elif mode == "ready":
+                finished = [future for future in jobs if future.done()]
+            else:
+                finished = wait(jobs, return_when=FIRST_COMPLETED).done
+            for future in as_completed(finished):
+                remote, target, space, mtime = jobs.pop(future)
+                reserved -= space
+                try:
+                    row, warning = future.result()
+                    if row[8]:
+                        cache.save_prepared(self.serial, remote, row[3] + ":" + str(mtime), row[8], sha256(Path(row[8])), row[5], row[6], row[7])
+                    record(row, warning)
+                except Exception as exc:
+                    failure(remote, target, exc)
+            if finished:
+                cache.commit()
+
+        def phase(message):
+            elapsed = max(time.monotonic() - started, .001)
+            eta = f"{elapsed / done * (total-done) / 60:.1f} min" if done else "calculating"
+            self.metrics.emit(f"{done:,}/{total:,} | {message} | {len(jobs)} queued | {done/elapsed:.1f} files/s | ETA {eta} | {errors} errors | {warnings} warnings")
+
         try:
             with ThreadPoolExecutor(max_workers=self.workers) as pool, report.open("w", encoding="utf-8-sig", newline="") as stream:
                 writer = csv.writer(stream)
@@ -383,11 +414,15 @@ class Worker(QThread):
                     for batch in chunks(paths):
                         if self.isInterruptionRequested():
                             break
+                        drain("ready")
                         self.log.emit(f"Processing {folder} ({len(batch)} files)")
+                        phase("Checking source file information")
                         stats = remote_stats(adb, self.serial, batch)
                         hashes = {p: cache.get(self.serial, p, stats.get(p)) for p in batch} if self.reuse_hashes else {}
                         hits += sum(bool(v) for v in hashes.values())
                         missing_hashes = [p for p in batch if not hashes.get(p)]
+                        if missing_hashes:
+                            phase(f"Hashing {len(missing_hashes)} source files")
                         fresh = remote_hashes(adb, self.serial, missing_hashes) if missing_hashes else {}
                         after = remote_stats(adb, self.serial, missing_hashes) if missing_hashes else {}
                         for p, digest in fresh.items():
@@ -397,108 +432,92 @@ class Worker(QThread):
                         targets = {p: safe_path(originals, p) for p in batch}
                         missing = [p for p in batch if not targets[p].exists() and stats.get(p) and hashes.get(p)]
                         need = sum(stats[p][0] for p in missing)
-                        if shutil.disk_usage(root).free < need:
-                            raise RuntimeError("Insufficient disk space for the next batch")
+                        if shutil.disk_usage(root).free < need + reserved:
+                            drain()
+                            if shutil.disk_usage(root).free < need:
+                                raise RuntimeError("Insufficient disk space for the next batch")
                         with tempfile.TemporaryDirectory(prefix="stage_", dir=root) as staging:
+                            phase(f"Receiving {len(missing)} files via USB" if missing else "Reusing existing originals")
                             pulled = pull_batch(adb, self.serial, missing, staging)
-                            jobs = {}
-                            reserved = 0
-                            # Limit in-flight work to the configured worker count.
-                            def drain(all_jobs=True):
-                                nonlocal reserved
-                                if not jobs:
-                                    return
-                                finished = list(jobs) if all_jobs else wait(jobs, return_when=FIRST_COMPLETED).done
-                                for future in as_completed(finished):
-                                    remote, target, space = jobs.pop(future)
-                                    reserved -= space
-                                    try:
-                                        row, warning = future.result()
-                                        if row[8]:
-                                            cache.save_prepared(self.serial, remote, row[3] + ":" + str(stats[remote][1]), row[8], sha256(Path(row[8])), row[5], row[6], row[7])
-                                        record(row, warning)
-                                    except Exception as exc:
-                                        failure(remote, target, exc)
-                                cache.commit()
-
-                            try:
-                                for remote in batch:
-                                    if self.isInterruptionRequested():
-                                        break
-                                    target = targets[remote]
-                                    try:
-                                        if not stats.get(remote) or not hashes.get(remote):
-                                            raise RuntimeError("Unable to read Android size or SHA-256")
-                                        size, mtime = stats[remote]
-                                        if size == 0:
-                                            raise RuntimeError("Source became empty after inventory; no media content")
-                                        digest = hashes[remote]
-                                        key = os.path.normcase(str(target.resolve()))
+                            phase("Verifying originals and preparing media")
+                            for remote in batch:
+                                if self.isInterruptionRequested():
+                                    break
+                                drain("ready")
+                                target = targets[remote]
+                                try:
+                                    if not stats.get(remote) or not hashes.get(remote):
+                                        raise RuntimeError("Unable to read Android size or SHA-256")
+                                    size, mtime = stats[remote]
+                                    if size == 0:
+                                        raise RuntimeError("Source became empty after inventory; no media content")
+                                    digest = hashes[remote]
+                                    key = os.path.normcase(str(target.resolve()))
+                                    if key in claimed and claimed[key] != remote:
+                                        raise RuntimeError("Original path collision")
+                                    claimed[key] = remote
+                                    target.parent.mkdir(parents=True, exist_ok=True)
+                                    if target.exists():
+                                        local_digest = sha256(target)
+                                        if local_digest != digest and self.reuse_hashes:
+                                            fresh_digest = remote_hashes(adb, self.serial, [remote]).get(remote)
+                                            fresh_stat = remote_stats(adb, self.serial, [remote]).get(remote)
+                                            if fresh_stat == stats[remote] and fresh_digest:
+                                                digest = fresh_digest
+                                                cache.put(self.serial, remote, fresh_stat, digest)
+                                        if target.stat().st_size != size or local_digest != digest:
+                                            raise RuntimeError("Existing original differs; use another export directory")
+                                    else:
+                                        temp = pulled.get(remote)
+                                        if temp is None or temp.stat().st_size != size:
+                                            raise RuntimeError("Pull failed or size mismatch; retry export")
+                                        local_digest = sha256(temp)
+                                        if local_digest != digest and self.reuse_hashes:
+                                            fresh_digest = remote_hashes(adb, self.serial, [remote]).get(remote)
+                                            fresh_stat = remote_stats(adb, self.serial, [remote]).get(remote)
+                                            if fresh_stat == stats[remote] and fresh_digest:
+                                                digest = fresh_digest
+                                                cache.put(self.serial, remote, fresh_stat, digest)
+                                        if local_digest != digest:
+                                            raise RuntimeError("Pull failed or SHA-256 mismatch; retry export")
+                                        temp.replace(target)
+                                        transferred += size
+                                    os.utime(target, (mtime, mtime))
+                                    duplicate = seen.setdefault(digest, remote)
+                                    output = None
+                                    suffix = target.suffix.lower()
+                                    if self.repair:
+                                        output = safe_path(ready, remote)
+                                        suffix = actual_suffix(target)
+                                        if suffix != target.suffix.lower():
+                                            output = output.with_name(output.name + suffix)
+                                            self.log.emit(f"Corrected format: {remote} -> {output.name}")
+                                        key = os.path.normcase(str(output.resolve()))
                                         if key in claimed and claimed[key] != remote:
-                                            raise RuntimeError("Original path collision")
+                                            raise RuntimeError("Prepared path collision")
                                         claimed[key] = remote
-                                        target.parent.mkdir(parents=True, exist_ok=True)
-                                        if target.exists():
-                                            local_digest = sha256(target)
-                                            if local_digest != digest and self.reuse_hashes:
-                                                fresh_digest = remote_hashes(adb, self.serial, [remote]).get(remote)
-                                                fresh_stat = remote_stats(adb, self.serial, [remote]).get(remote)
-                                                if fresh_stat == stats[remote] and fresh_digest:
-                                                    digest = fresh_digest
-                                                    cache.put(self.serial, remote, fresh_stat, digest)
-                                            if target.stat().st_size != size or local_digest != digest:
-                                                raise RuntimeError("Existing original differs; use another export directory")
-                                        else:
-                                            temp = pulled.get(remote)
-                                            if temp is None or temp.stat().st_size != size:
-                                                raise RuntimeError("Pull failed or size mismatch; retry export")
-                                            local_digest = sha256(temp)
-                                            if local_digest != digest and self.reuse_hashes:
-                                                fresh_digest = remote_hashes(adb, self.serial, [remote]).get(remote)
-                                                fresh_stat = remote_stats(adb, self.serial, [remote]).get(remote)
-                                                if fresh_stat == stats[remote] and fresh_digest:
-                                                    digest = fresh_digest
-                                                    cache.put(self.serial, remote, fresh_stat, digest)
-                                            if local_digest != digest:
-                                                raise RuntimeError("Pull failed or SHA-256 mismatch; retry export")
-                                            temp.replace(target)
-                                            transferred += size
-                                        os.utime(target, (mtime, mtime))
-                                        duplicate = seen.setdefault(digest, remote)
-                                        output = None
-                                        suffix = target.suffix.lower()
-                                        if self.repair:
-                                            output = safe_path(ready, remote)
-                                            suffix = actual_suffix(target)
-                                            if suffix != target.suffix.lower():
-                                                output = output.with_name(output.name + suffix)
-                                                self.log.emit(f"Corrected format: {remote} -> {output.name}")
-                                            key = os.path.normcase(str(output.resolve()))
-                                            if key in claimed and claimed[key] != remote:
-                                                raise RuntimeError("Prepared path collision")
-                                            claimed[key] = remote
-                                            if shutil.disk_usage(root).free < reserved + size * 2:
-                                                drain()
-                                                if shutil.disk_usage(root).free < size * 2:
-                                                    raise RuntimeError("Insufficient space for prepared copy")
-                                            saved = cache.prepared(self.serial, remote, digest + ":" + str(mtime))
-                                            if saved and saved[0] == str(output) and output.is_file() and sha256(output) == saved[1]:
-                                                reused += 1
-                                                record([remote, str(target), size, digest, duplicate if duplicate != remote else "",
-                                                        saved[2], saved[3], saved[4], str(output)], int("unsupported metadata format" in saved[4]))
-                                                continue
-                                            reserved += size * 2
-                                        future = pool.submit(process, remote, target, size, mtime, digest,
-                                                             duplicate, output, suffix, staging)
-                                        jobs[future] = (remote, target, size * 2 if self.repair else 0)
-                                        if len(jobs) >= self.workers:
-                                            drain(False)
-                                    except Exception as exc:
-                                        failure(remote, target, exc)
-                            finally:
-                                drain()
+                                        if shutil.disk_usage(root).free < reserved + size * 2:
+                                            drain()
+                                            if shutil.disk_usage(root).free < size * 2:
+                                                raise RuntimeError("Insufficient space for prepared copy")
+                                        saved = cache.prepared(self.serial, remote, digest + ":" + str(mtime))
+                                        if saved and saved[0] == str(output) and output.is_file() and sha256(output) == saved[1]:
+                                            reused += 1
+                                            record([remote, str(target), size, digest, duplicate if duplicate != remote else "",
+                                                    saved[2], saved[3], saved[4], str(output)], int("unsupported metadata format" in saved[4]))
+                                            continue
+                                        reserved += size * 2
+                                    future = pool.submit(process, remote, target, size, mtime, digest,
+                                                         duplicate, output, suffix)
+                                    jobs[future] = (remote, target, size * 2 if self.repair else 0, mtime)
+                                    if len(jobs) >= self.workers * 2:
+                                        drain("one")
+                                except Exception as exc:
+                                    failure(remote, target, exc)
                     if self.isInterruptionRequested():
                         break
+                phase("Finishing queued metadata work")
+                drain()
         finally:
             # The executor has joined every thread before closing its ExifTool session.
             helpers.close()
