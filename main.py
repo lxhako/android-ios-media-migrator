@@ -53,6 +53,31 @@ def device():
         raise RuntimeError("Connect exactly one authorized Android device.")
     return ready[0]
 
+def read_device_health(serial=None):
+    serial = serial or device()
+    raw = adb(serial, "shell", "dumpsys battery", timeout=8).decode("utf-8", "replace")
+    fields = {}
+    for line in raw.splitlines():
+        if ":" in line:
+            key, value = line.strip().split(":", 1)
+            fields[key.lower()] = value.strip()
+    from battery_policy import parse_battery
+    return parse_battery(fields)
+
+class HealthProbe(QThread):
+    result = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, serial=None):
+        super().__init__()
+        self.serial = serial
+
+    def run(self):
+        try:
+            self.result.emit(read_device_health(self.serial))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
 def scan(serial):
     # NUL-delimited paths, including spaces and Unicode. Prune private/cache trees.
     cmd = "find /storage/emulated/0 -type d \\( -name '.*' -o -path '/storage/emulated/0/Android/data' -o -path '/storage/emulated/0/Android/obb' \\) -prune -o -type f -print0"
@@ -555,6 +580,14 @@ class Window(QWidget):
         self.last_export = ""
         self.last_report = ""
         self.scan_valid = False
+        self.health_probe = None
+        self.health_action = None
+        self.health = None
+        self.low_alerted = False
+        self.health_dialog = None
+        self.health_timer = QTimer(self)
+        self.health_timer.setInterval(15000)
+        self.health_timer.timeout.connect(self.poll_health)
 
         def label(text, name="muted"):
             widget = QLabel(text)
@@ -637,6 +670,16 @@ class Window(QWidget):
         connect_layout.addStretch(1)
         self.status = label("Connect your Samsung via USB and authorize debugging.", "device")
         connect_layout.addWidget(self.status)
+        self.health_status = label("Battery: checking device...")
+        connect_layout.addWidget(self.health_status)
+        self.battery_bar = QProgressBar()
+        self.battery_bar.setRange(0, 100)
+        self.battery_bar.setFormat("Battery: %p%")
+        self.battery_bar.hide()
+        connect_layout.addWidget(self.battery_bar)
+        connect_layout.addWidget(label("Recommended starting charge: 50%. Starting at 10% or below is blocked. Scanning is still available."))
+        self.health_button = button("Check device health", "shield", self.poll_health)
+        connect_layout.addWidget(self.health_button)
         connect_layout.addWidget(label("1. Connect the phone with a USB data cable.\n2. Enable USB debugging and accept the authorization prompt.\n3. Keep the phone connected during migration."))
         self.scan_button = button("Scan Android device", "scan", self.start_scan, "primary")
         connect_layout.addWidget(self.scan_button)
@@ -776,6 +819,8 @@ class Window(QWidget):
         activity_layout.addLayout(activity_header)
         self.live = label("Idle")
         activity_layout.addWidget(self.live)
+        self.live_health = label("Device battery: not checked")
+        activity_layout.addWidget(self.live_health)
         self.bar = QProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
@@ -799,6 +844,94 @@ class Window(QWidget):
         self.cancel.setEnabled(False)
         self.selection_summary()
         self.show_page(0)
+        self.health_timer.start()
+        QTimer.singleShot(0, self.poll_health)
+
+    def poll_health(self):
+        if self.health_probe is not None:
+            return
+        if self.busy and self.worker and self.worker.job == "report":
+            return
+        self.health_probe = HealthProbe(self.serial if self.scan_valid else None)
+        self.health_probe.result.connect(self.health_received)
+        self.health_probe.failed.connect(self.health_failed)
+        self.health_probe.finished.connect(self.health_probe_finished)
+        self.health_probe.start()
+
+    def health_probe_finished(self):
+        probe = self.health_probe
+        self.health_probe = None
+        if probe:
+            probe.deleteLater()
+        if self.health_action is not None:
+            QTimer.singleShot(0, self.poll_health)
+
+    def health_failed(self, message):
+        self.health = None
+        self.battery_bar.hide()
+        self.health_status.setText("Battery unavailable. Connect and authorize your phone.")
+        self.live_health.setText("Device battery unavailable")
+        if self.health_action is not None:
+            self.health_action = None
+            self.refresh_navigation()
+            QMessageBox.warning(self, "Device check failed", "Cannot verify the battery. Reconnect your phone and retry.\n" + message)
+
+    def health_received(self, health):
+        self.health = health
+        level = health["level"]
+        state = health["power"]
+        temp = health["temperature"]
+        temperature = f" | Battery temperature: {temp:.1f} C" if temp is not None else ""
+        message = f"Battery: {level}% | {state}{temperature}"
+        from battery_policy import start_policy
+        policy = start_policy(level)
+        color = "#ff9292" if policy == "block" else "#e5b967" if policy == "warn" else "#8eddb7"
+        self.battery_bar.show()
+        self.battery_bar.setValue(level)
+        self.battery_bar.setStyleSheet("QProgressBar::chunk { background: " + color + "; }")
+        self.health_status.setText(message + (" | Charge before starting" if policy == "block" else " | Recommended: at least 50%" if policy == "warn" else " | Ready"))
+        self.live_health.setText(message)
+        self.health_status.setStyleSheet("color: " + color)
+        self.live_health.setStyleSheet("color: " + color)
+        action = self.health_action
+        self.health_action = None
+        self.refresh_navigation()
+        if action is not None:
+            if policy == "block":
+                QMessageBox.warning(self, "Battery too low", f"Battery is {level}%. Charge above 10% before starting. At least 50% is recommended.")
+                return
+            if policy == "warn":
+                answer = QMessageBox.question(self, "Low battery", f"Battery is {level}%. At least 50% is recommended. A power loss can interrupt migration. Continue at your own risk?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            action()
+            return
+        if level > 10:
+            self.low_alerted = False
+        if self.busy and self.worker and self.worker.job in {"export", "hash"} and level <= 10 and not self.low_alerted and not self.worker.isInterruptionRequested():
+            self.low_alerted = True
+            active = self.worker
+            self.logs.appendPlainText(f"Critical battery: {level}%. User decision requested.")
+            dialog = QMessageBox(QMessageBox.Icon.Warning, "Critical phone battery", f"Battery has reached {level}%. Stop safely and charge, or continue at your own risk?", parent=self)
+            stop_button = dialog.addButton("Stop safely", QMessageBox.ButtonRole.AcceptRole)
+            dialog.addButton("Continue", QMessageBox.ButtonRole.RejectRole)
+            dialog.setDefaultButton(stop_button)
+            self.health_dialog = dialog
+            def decided(_):
+                if dialog.clickedButton() == stop_button and self.worker is active and self.busy:
+                    self.stop()
+                self.health_dialog = None
+                dialog.deleteLater()
+            dialog.finished.connect(decided)
+            dialog.open()
+
+    def require_battery(self, action):
+        if self.health_action is not None:
+            return
+        self.health_action = action
+        self.refresh_navigation()
+        # If a periodic probe is already in flight, its fresh result is used.
+        self.poll_health()
 
     def toggle_log(self):
         visible = self.logs.isHidden()
@@ -821,12 +954,12 @@ class Window(QWidget):
                    "background: transparent; color: #8eddb7;" if i < index else "background: transparent; color: #9aaac1;"))
         self.step_count.setText(f"Step {index+1} of {len(self.steps)}")
         selected = any(item.checkState(0) == Qt.CheckState.Checked for item in self.leaves)
-        self.back_button.setEnabled(not self.busy and index > 0)
+        self.back_button.setEnabled(not self.busy and self.health_action is None and index > 0)
         allowed = [self.scan_valid, selected, selected and bool(self.destination.text().strip()), bool(self.last_export), True][index]
-        self.next_button.setEnabled(not self.busy and allowed)
+        self.next_button.setEnabled(not self.busy and self.health_action is None and allowed)
         self.next_button.setText("Close" if index == 4 else "Next: " + self.steps[index+1][0])
-        self.export_button.setEnabled(not self.busy and self.scan_valid and selected)
-        self.hash_button.setEnabled(not self.busy and self.scan_valid and selected)
+        self.export_button.setEnabled(not self.busy and self.health_action is None and self.scan_valid and selected)
+        self.hash_button.setEnabled(not self.busy and self.health_action is None and self.scan_valid and selected)
         self.report_button.setEnabled(not self.busy)
 
     def go_back(self):
@@ -844,6 +977,9 @@ class Window(QWidget):
             self.show_page(index+1)
 
     def start_hash(self):
+        self.require_battery(self.start_hash_checked)
+
+    def start_hash_checked(self):
         selected = self.selected_paths()
         if not selected:
             QMessageBox.warning(self, "Hash index", "Scan and select folders first.")
@@ -931,6 +1067,8 @@ class Window(QWidget):
 
     def idle(self):
         self.busy = False
+        if self.health_dialog is not None:
+            self.health_dialog.reject()
         self.scan_button.setEnabled(True)
         self.export_button.setEnabled(bool(self.groups))
         self.cancel.setEnabled(False)
@@ -1104,7 +1242,7 @@ class Window(QWidget):
         self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
         self.bar.setRange(0, len(selected))
         self.bar.setValue(0)
-        self.launch(Worker("export", serial, selected, dest, repair, self.worker_count.currentData(), self.cached_hashes.isChecked()), self.export_finished)
+        self.require_battery(lambda: self.launch(Worker("export", serial, selected, dest, repair, self.worker_count.currentData(), self.cached_hashes.isChecked()), self.export_finished))
 
     def export_finished(self, message):
         self.last_export = str(message)
@@ -1120,11 +1258,15 @@ class Window(QWidget):
             self.cancel.setEnabled(False)
 
     def closeEvent(self, event):
+        if self.health_probe is not None or self.health_action is not None:
+            event.ignore()
+            return
         if self.worker and self.worker.isRunning():
             if self.worker.job != "report":
                 self.stop()
             event.ignore()
         else:
+            self.health_timer.stop()
             event.accept()
 
 if __name__ == "__main__":
