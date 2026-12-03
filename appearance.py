@@ -5,6 +5,9 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtGui import QPainter
 
 PATHS = {
+    "thermometer": '<path d="M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0Z"/><path d="M12 9v8"/><circle cx="12" cy="18" r="1.5"/>',
+    "activity": '<path d="M2 12h5l3-7 4 14 3-7h5"/>',
+    "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
     "migration": '<rect x="2" y="3" width="7" height="18" rx="2"/><rect x="15" y="3" width="7" height="18" rx="2"/><path d="M10 9h4m-2-2 2 2-2 2M14 15h-4m2-2-2 2 2 2M5 18h1m12 0h1"/>',
     "gallery": '<rect x="6" y="3" width="15" height="15" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12M6 14l5-5 4 4 2-2 4 4"/><circle cx="16" cy="7" r="1"/>',
     "settings": '<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="#172131"/><circle cx="16" cy="12" r="2" fill="#172131"/><circle cx="10" cy="18" r="2" fill="#172131"/>',
