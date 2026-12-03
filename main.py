@@ -12,6 +12,7 @@ import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from media_cache import Cache
+from issue_store import archive_issue, append_issue
 from library_audit import audit, history
 from contextlib import ExitStack
 from metadata_report import generate_report
@@ -331,10 +332,13 @@ class Worker(QThread):
                         continue
                     size = stat[0]
                     largest = max(largest, size)
-                    if not safe_path(root / "originals", p).exists():
-                        missing += size
-                    if self.repair and not safe_path(root / "iPhone_Ready", p).exists():
-                        prepared += size
+                    try:
+                        if not safe_path(root / "originals", p).exists():
+                            missing += size
+                        if self.repair and not safe_path(root / "iPhone_Ready", p).exists():
+                            prepared += size
+                    except (OSError, ValueError, RuntimeError):
+                        unknown += 1
                 required = missing + prepared + (2 * largest if self.repair else 0)
                 self.result.emit((required, shutil.disk_usage(root).free, unknown))
             else:
@@ -351,6 +355,9 @@ class Worker(QThread):
             ready.mkdir(parents=True, exist_ok=True)
         report = root / ("media_report_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".csv")
         seen = {}
+        verified = {}
+        run_id = report.stem.removeprefix("media_report_")
+        review_copies = review_failures = existing_count = downloaded_count = 0
         errors = warnings = done = transferred = 0
         total = len(self.files)
         started = time.monotonic()
@@ -398,9 +405,26 @@ class Worker(QThread):
 
         # The coordinator alone writes originals and reports, and reserves output
         # names before scheduling work. All tasks finish before staging is removed.
+        def save_issue(remote, target, reason):
+            nonlocal review_copies, review_failures
+            archived = ""
+            try:
+                archived = archive_issue(root, remote, target, verified.get(remote), sha256)
+                review_copies += bool(archived)
+            except Exception as exc:
+                review_failures += 1
+                self.log.emit(f"Review copy unavailable: {remote}: {exc}")
+            try:
+                append_issue(root, run_id, remote, target, reason, archived)
+            except Exception as exc:
+                review_failures += 1
+                self.log.emit(f"Issue manifest write failed: {remote}: {exc}")
+
         def record(row, warning=0):
             nonlocal done, errors, warnings
             writer.writerow(row)
+            if warning or row[7].startswith("ERROR:"):
+                save_issue(row[0], row[1], row[7])
             done += 1
             errors += int(row[7].startswith("ERROR:"))
             warnings += warning
@@ -413,7 +437,7 @@ class Worker(QThread):
 
         def failure(remote, target, exc):
             self.log.emit(f"Error: {remote}: {exc}")
-            record([remote, str(target), "", "", "", "", "", "ERROR: " + str(exc), ""])
+            record([remote, str(target), "", verified.get(remote, ""), "", "", "", "ERROR: " + str(exc), ""])
 
         self.log.emit(f"Parallel metadata workers: {self.workers}; full SHA-256 verification enabled.")
         claimed = {}
@@ -473,7 +497,13 @@ class Worker(QThread):
                             hashes[p] = digest if stats.get(p) == after.get(p) else None
                             cache.put(self.serial, p, stats.get(p), hashes[p])
                         cache.commit()
-                        targets = {p: safe_path(originals, p) for p in batch}
+                        targets = {}
+                        for p in batch:
+                            try:
+                                targets[p] = safe_path(originals, p)
+                            except (OSError, ValueError, RuntimeError) as exc:
+                                failure(p, "", exc)
+                        batch = [p for p in batch if p in targets]
                         missing = [p for p in batch if not targets[p].exists() and stats.get(p) and hashes.get(p)]
                         need = sum(stats[p][0] for p in missing)
                         if shutil.disk_usage(root).free < need + reserved:
@@ -526,6 +556,11 @@ class Worker(QThread):
                                             raise RuntimeError("Pull failed or SHA-256 mismatch; retry export")
                                         temp.replace(target)
                                         transferred += size
+                                    verified[remote] = digest
+                                    if remote in missing:
+                                        downloaded_count += 1
+                                    else:
+                                        existing_count += 1
                                     os.utime(target, (mtime, mtime))
                                     duplicate = seen.setdefault(digest, remote)
                                     output = None
@@ -567,15 +602,16 @@ class Worker(QThread):
             helpers.close()
             cache.close()
         self.log.emit(f"Hash cache hits: {hits:,}; verified prepared copies reused: {reused:,}")
-        self.metrics.emit(f"{done:,}/{total:,} | {hits:,} cached hashes | {reused:,} prepared copies reused | {errors} errors | {warnings} warnings")
+        self.log.emit(f"Existing originals verified: {existing_count:,}; newly downloaded: {downloaded_count:,}; review copies: {review_copies:,}; review archive failures: {review_failures:,}")
+        self.metrics.emit(f"{done:,}/{total:,} | {existing_count:,} existing originals | {downloaded_count:,} new downloads | {reused:,} prepared copies reused | {errors} errors | {warnings} warnings")
         self.progress.emit(done, total)
-        self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {done-errors:,} without errors; {errors} errors; {warnings} warnings. Report: {report}")
+        self.result.emit(f"{'Stopped' if self.isInterruptionRequested() else 'Finished'}: {done:,}/{total:,}; {done-errors:,} without errors; {errors} errors; {warnings} warnings. Existing originals: {existing_count:,}; new downloads: {downloaded_count:,}; review copies: {review_copies:,}; review archive failures: {review_failures:,}. Report: {report}")
 
 
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.3.1")
+        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.4")
         self.resize(1200, 800)
         self.serial = None
         self.groups = {}
@@ -826,7 +862,7 @@ class Window(QWidget):
             self.monitor_cards[key] = value
             monitor.addWidget(card, 1)
         transfer_layout.addLayout(monitor)
-        self.export_button = button("Start export / resume", "download", self.start_export, "primary")
+        self.export_button = button("Check existing files / transfer missing", "download", self.start_export, "primary")
         self.cancel = button("Stop safely", "stop", self.stop, "danger")
         self.cancel.setToolTip("Stops scheduling new work and saves completed results.")
         actions = QHBoxLayout()
@@ -841,8 +877,10 @@ class Window(QWidget):
         finish_layout.addWidget(self.finish_result)
         self.report_button = button("Generate full metadata CSV", "report", self.start_report, "primary")
         self.open_button = button("Open export folder", "folder", self.open_exports)
+        self.issues_button = button("Open files needing review", "folder", self.open_issues)
         finish_layout.addWidget(self.report_button)
         finish_layout.addWidget(self.open_button)
+        finish_layout.addWidget(self.issues_button)
         self.audit_button = button("Audit library and find exact duplicates", "shield", self.start_audit)
         self.history_button = button("Export history", "clock", self.start_history)
         self.review_button = button("Review flagged media", "report", self.review_flagged)
@@ -1166,6 +1204,13 @@ class Window(QWidget):
         self.bar.setValue(100)
         QMessageBox.information(self, "Metadata report", str(message))
 
+    def open_issues(self):
+        path = Path(self.destination.text()).expanduser() / "Samsung_Media" / "Needs_Review"
+        if path.is_dir():
+            os.startfile(str(path.resolve()))
+        else:
+            QMessageBox.information(self, "Files needing review", "No issue archive exists yet.")
+
     def open_exports(self):
         path = Path(self.destination.text()).expanduser() / "Samsung_Media"
         if path.is_dir():
@@ -1417,7 +1462,7 @@ class Window(QWidget):
         if required > free:
             QMessageBox.warning(self, "Insufficient space", f"Estimated additional space: {gib(required)}; available: {gib(free)}.")
             return
-        if QMessageBox.question(self, "Confirm export", f"Export {len(selected):,} files to:\n{dest}\n\nEstimated additional space: {gib(required)}. Unknown sizes: {unknown}. Existing originals will be verified, not overwritten. Continue?") != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(self, "Confirm export", f"Export {len(selected):,} files to:\n{dest}\n\nEstimated additional space: {gib(required)}. Unknown sizes: {unknown}. Existing originals will be verified, not overwritten. Only missing originals are downloaded. Verified prepared copies are reused; problems are archived in Needs_Review. Continue?") != QMessageBox.StandardButton.Yes:
             self.live.setText("Export cancelled")
             return
         self.logs.appendPlainText(f"Starting export of {len(selected)} files to {dest}")
@@ -1474,7 +1519,7 @@ if __name__ == "__main__":
     if not ADB.is_file() or not EXIF.is_file():
         QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
         sys.exit(1)
-    print("Launching Migration Wizard 2.3.1 from:", Path(__file__).resolve(), flush=True)
+    print("Launching Migration Wizard 2.4 from:", Path(__file__).resolve(), flush=True)
     window = Window()
     window.show()
     sys.exit(app.exec())
