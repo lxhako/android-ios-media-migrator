@@ -12,6 +12,7 @@ import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from media_cache import Cache
+from library_audit import audit, history
 from contextlib import ExitStack
 from metadata_report import generate_report
 from exiftool import ExifToolHelper
@@ -25,7 +26,7 @@ from PySide6.QtGui import QFont, QPalette, QColor
 from appearance import STYLE, icon, stat_card, CATEGORY_ICONS
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView, QFrame, QSplitter, QScrollArea, QSizePolicy, QComboBox, QStackedWidget)
+    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView, QFrame, QSplitter, QScrollArea, QSizePolicy, QComboBox, QStackedWidget, QDialog)
 
 ROOT = Path(__file__).resolve().parent
 ADB = ROOT / "tools/platform-tools/adb.exe"
@@ -313,6 +314,11 @@ class Worker(QThread):
                     self.result.emit(f"Hash indexing processed {done:,}/{len(self.files):,}; {hits+indexed:,} indexed; {done-hits-indexed:,} failed.")
                 finally:
                     cache.close()
+            elif self.job == "audit":
+                self.metrics.emit("Auditing local originals and prepared-copy records...")
+                self.result.emit(audit(self.destination, self.isInterruptionRequested, self.progress.emit))
+            elif self.job == "history":
+                self.result.emit(history(self.destination))
             elif self.job == "report":
                 self.metrics.emit("Reading metadata from all prepared files...")
                 output, count = generate_report(EXIF, Path(self.destination))
@@ -575,7 +581,7 @@ class Worker(QThread):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.2")
+        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.3")
         self.resize(1200, 800)
         self.serial = None
         self.groups = {}
@@ -843,6 +849,12 @@ class Window(QWidget):
         self.open_button = button("Open export folder", "folder", self.open_exports)
         finish_layout.addWidget(self.report_button)
         finish_layout.addWidget(self.open_button)
+        self.audit_button = button("Audit library and find exact duplicates", "shield", self.start_audit)
+        self.history_button = button("Export history", "clock", self.start_history)
+        finish_layout.addWidget(self.audit_button)
+        finish_layout.addWidget(self.history_button)
+        self.audit_summary = label("Library audit has not been run.")
+        finish_layout.addWidget(self.audit_summary)
         self.report_result = label("The CSV is saved beside originals and iPhone_Ready.")
         finish_layout.addWidget(self.report_result)
         finish_layout.addWidget(label("Test a few prepared photos and videos in Apple Photos before importing the entire library."))
@@ -893,7 +905,7 @@ class Window(QWidget):
     def poll_health(self):
         if self.health_probe is not None:
             return
-        if self.busy and self.worker and self.worker.job == "report":
+        if self.busy and self.worker and self.worker.job in {"report", "audit", "history"}:
             return
         self.health_probe = HealthProbe(self.serial if self.scan_valid else None, not self.device_details and not self.busy and self.health_action is None)
         self.health_probe.result.connect(self.health_received)
@@ -1027,6 +1039,8 @@ class Window(QWidget):
         self.export_button.setEnabled(not self.busy and self.health_action is None and self.scan_valid and selected)
         self.hash_button.setEnabled(not self.busy and self.health_action is None and self.scan_valid and selected)
         self.report_button.setEnabled(not self.busy)
+        self.audit_button.setEnabled(not self.busy)
+        self.history_button.setEnabled(not self.busy)
 
     def go_back(self):
         if not self.busy:
@@ -1060,6 +1074,54 @@ class Window(QWidget):
     def hash_finished(self, message):
         self.logs.appendPlainText(str(message))
         QMessageBox.information(self, "Hash index", str(message))
+
+    def start_audit(self):
+        root = Path(self.destination.text()).expanduser().resolve() / "Samsung_Media"
+        if not (root / "originals").is_dir():
+            QMessageBox.warning(self, "Library audit", "Export originals first.")
+            return
+        self.bar.setRange(0, 0)
+        self.launch(Worker("audit", destination=str(root)), self.audit_finished)
+
+    def start_history(self):
+        root = Path(self.destination.text()).expanduser().resolve() / "Samsung_Media"
+        self.launch(Worker("history", destination=str(root)), self.history_finished)
+
+    def show_review(self, title, headers, rows):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(1000, 600)
+        layout = QVBoxLayout(dialog)
+        note = QLabel(f"{len(rows):,} records. Showing up to 2,000 rows. Full results are available in CSV files.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        tree = QTreeWidget()
+        tree.setHeaderLabels(headers)
+        tree.setAlternatingRowColors(True)
+        tree.setUniformRowHeights(True)
+        tree.setSortingEnabled(False)
+        for row in rows[:2000]:
+            tree.addTopLevelItem(QTreeWidgetItem([str(value) for value in row]))
+        tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        tree.header().setStretchLastSection(True)
+        for index in range(len(headers)-1):
+            tree.setColumnWidth(index, 140)
+        layout.addWidget(tree, 1)
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close)
+        dialog.exec()
+
+    def audit_finished(self, result):
+        summary = (f"{result['files']:,} originals audited | {result['groups']:,} exact duplicate groups | "
+                   f"{result['duplicates']:,} additional identical copies | {result['review']:,} records flagged for review")
+        self.audit_summary.setText(summary)
+        self.logs.appendPlainText(summary)
+        self.live.setText("Library audit completed. No files deleted.")
+        self.show_review("Exact duplicates (read-only)", ["SHA-256", "Bytes", "Group size", "Role", "Original"], result["duplicate_rows"])
+
+    def history_finished(self, rows):
+        self.show_review("Export history", ["Report", "Rows", "Errors", "Metadata warnings"], rows)
 
     def start_report(self):
         root = Path(self.destination.text()).expanduser().resolve() / "Samsung_Media"
@@ -1112,7 +1174,7 @@ class Window(QWidget):
         self.preflight_data = None
         self.scan_button.setEnabled(False)
         self.export_button.setEnabled(False)
-        self.cancel.setEnabled(worker.job != "report")
+        self.cancel.setEnabled(worker.job not in {"report", "history"})
         self.report_button.setEnabled(False)
         self.hash_button.setEnabled(False)
         self.cached_hashes.setEnabled(False)
@@ -1373,7 +1435,7 @@ if __name__ == "__main__":
     if not ADB.is_file() or not EXIF.is_file():
         QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
         sys.exit(1)
-    print("Launching Migration Wizard 2.2 from:", Path(__file__).resolve(), flush=True)
+    print("Launching Migration Wizard 2.3 from:", Path(__file__).resolve(), flush=True)
     window = Window()
     window.show()
     sys.exit(app.exec())
