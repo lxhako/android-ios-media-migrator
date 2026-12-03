@@ -25,7 +25,7 @@ from PySide6.QtGui import QFont, QPalette, QColor
 from appearance import STYLE, icon, stat_card, CATEGORY_ICONS
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem, QFileDialog,
-    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView, QFrame, QSplitter, QScrollArea, QSizePolicy, QComboBox)
+    QProgressBar, QPlainTextEdit, QCheckBox, QMessageBox, QLineEdit, QHeaderView, QFrame, QSplitter, QScrollArea, QSizePolicy, QComboBox, QStackedWidget)
 
 ROOT = Path(__file__).resolve().parent
 ADB = ROOT / "tools/platform-tools/adb.exe"
@@ -550,58 +550,108 @@ class Window(QWidget):
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
 
-        def label(text, name):
+        self.busy = False
+        self.operation_page = 0
+        self.last_export = ""
+        self.last_report = ""
+        self.scan_valid = False
+
+        def label(text, name="muted"):
             widget = QLabel(text)
             widget.setObjectName(name)
+            widget.setWordWrap(True)
             return widget
 
         def button(text, symbol, slot, name=""):
             widget = QPushButton(icon(symbol), text)
-            widget.setIconSize(QSize(18, 18))
+            widget.setIconSize(QSize(20, 20))
             if name:
                 widget.setObjectName(name)
             widget.clicked.connect(slot)
             return widget
 
+        self.setMinimumSize(820, 620)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(16)
         header = QHBoxLayout()
         logo = QLabel()
-        logo.setPixmap(icon("phone", "#83afff", 42).pixmap(42, 42))
+        logo.setPixmap(icon("migration", "#83afff", 40).pixmap(40, 40))
         header.addWidget(logo)
         heading = QVBoxLayout()
-        heading.setSpacing(2)
         heading.addWidget(label("Android Media Migrator", "heading"))
-        heading.addWidget(label("Local media backup  /  Historical date recovery", "muted"))
+        heading.addWidget(label("Guided migration  /  Local and read-only"))
         header.addLayout(heading, 1)
-        header.addWidget(label("LOCAL  |  READ-ONLY ANDROID ACCESS", "device"))
+        header.addWidget(label("SHA-256 protected", "device"))
         layout.addLayout(header)
 
+        body = QHBoxLayout()
+        body.setSpacing(22)
+        rail = QFrame()
+        rail.setObjectName("panel")
+        rail.setFixedWidth(212)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(12, 16, 12, 16)
+        rail_layout.setSpacing(10)
+        rail_layout.addWidget(label("MIGRATION WORKFLOW"))
+        self.steps = [
+            ("Connect device", "phone"),
+            ("Choose media", "gallery"),
+            ("Export settings", "settings"),
+            ("Transfer", "migration"),
+            ("Verify & finish", "report"),
+        ]
+        self.step_labels = []
+        for number, (name, symbol) in enumerate(self.steps, 1):
+            step = QLabel()
+            step.setMinimumHeight(48)
+            self.step_labels.append(step)
+            rail_layout.addWidget(step)
+        rail_layout.addStretch(1)
+        rail_layout.addWidget(label("Original Android files remain untouched."))
+        body.addWidget(rail)
+        self.pages = QStackedWidget()
+        body.addWidget(self.pages, 1)
+        layout.addLayout(body, 1)
+
+        def page(title, subtitle, symbol):
+            widget = QWidget()
+            content = QVBoxLayout(widget)
+            content.setContentsMargins(4, 4, 4, 4)
+            content.setSpacing(14)
+            top = QHBoxLayout()
+            picture = QLabel()
+            picture.setPixmap(icon(symbol, "#83afff", 36).pixmap(36, 36))
+            top.addWidget(picture)
+            titles = QVBoxLayout()
+            titles.addWidget(label(title, "pageTitle"))
+            titles.addWidget(label(subtitle))
+            top.addLayout(titles, 1)
+            content.addLayout(top)
+            self.pages.addWidget(widget)
+            return content
+
+        connect_layout = page("Connect your Android device", "Start by discovering your media library.", "phone")
+        connect_layout.addStretch(1)
         self.status = label("Connect your Samsung via USB and authorize debugging.", "device")
-        layout.addWidget(self.status)
+        connect_layout.addWidget(self.status)
+        connect_layout.addWidget(label("1. Connect the phone with a USB data cable.\n2. Enable USB debugging and accept the authorization prompt.\n3. Keep the phone connected during migration."))
+        self.scan_button = button("Scan Android device", "scan", self.start_scan, "primary")
+        connect_layout.addWidget(self.scan_button)
+        connect_layout.addStretch(2)
+
+        media_layout = page("Choose your media", "Select entire categories or expand them to choose individual folders.", "gallery")
         cards = QHBoxLayout()
         self.card_values = {}
         for key, title, symbol in [
-            ("photos", "Selected photos", "image"),
-            ("videos", "Selected videos", "video"),
-            ("size", "Selected media", "folder"),
-            ("free", "PC free space", "disk"),
+            ("photos", "Photos", "image"), ("videos", "Videos", "video"),
+            ("size", "Media size", "folder"), ("free", "PC free space", "disk"),
         ]:
             card, value = stat_card(title, symbol)
             self.card_values[key] = value
             cards.addWidget(card, 1)
-        layout.addLayout(cards)
-
-        workspace = QSplitter(Qt.Orientation.Horizontal)
-        workspace.setChildrenCollapsible(False)
-        library = QWidget()
-        library_layout = QVBoxLayout(library)
-        library_layout.setContentsMargins(0, 0, 0, 0)
-        library_layout.setSpacing(8)
-        library.setMinimumWidth(420)
+        media_layout.addLayout(cards)
         library_header = QHBoxLayout()
-        library_header.addWidget(label("01   Media library", "section"))
         library_header.addStretch()
-        self.scan_button = button("Scan Android", "scan", self.start_scan, "primary")
-        library_header.addWidget(self.scan_button)
         self.selection_buttons = []
         for title, symbol, state in [
             ("Select all", "check", Qt.CheckState.Checked),
@@ -610,14 +660,15 @@ class Window(QWidget):
             control = button(title, symbol, lambda checked=False, s=state: self.select(s))
             library_header.addWidget(control)
             self.selection_buttons.append(control)
-        library_layout.addLayout(library_header)
-
+        library_header.addWidget(button("Expand all", "expand", lambda: self.tree.expandAll()))
+        library_header.addWidget(button("Collapse all", "collapse", lambda: self.tree.collapseAll()))
+        media_layout.addLayout(library_header)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("Search albums or apps...")
         self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(self.filter_folders)
-        library_layout.addWidget(self.search)
+        media_layout.addWidget(self.search)
 
         self.tree = QTreeWidget()
         self.tree.setAlternatingRowColors(True)
@@ -631,93 +682,162 @@ class Window(QWidget):
         for column in range(1, 5):
             self.tree.header().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.itemChanged.connect(self.schedule_summary)
+        self.tree.itemChanged.connect(self.invalidate_export)
         self.tree.setMinimumHeight(220)
-        library_layout.addWidget(self.tree, 1)
-        workspace.addWidget(library)
+        media_layout.addWidget(self.tree, 1)
 
-        panel = QFrame()
-        panel.setObjectName("panel")
-        transfer = QVBoxLayout(panel)
-        transfer.setContentsMargins(12, 10, 12, 10)
-        transfer.setSpacing(8)
-        transfer.addWidget(label("02   Export settings", "section"))
+        settings_page = page("Configure your export", "Choose the destination, performance and verification options.", "settings")
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        settings_widget = QFrame()
+        settings_widget.setObjectName("panel")
+        settings_layout = QVBoxLayout(settings_widget)
+        settings_layout.setContentsMargins(18, 18, 18, 18)
+        settings_layout.setSpacing(14)
+        settings_layout.addWidget(label("Media preparation", "section"))
         self.repair = QCheckBox("Prepare iPhone copies and recover dates")
         self.repair.setToolTip("Create separate iPhone-ready copies, retaining the original backup.")
         self.repair.setChecked(True)
         self.repair.toggled.connect(self.schedule_summary)
-        transfer.addWidget(self.repair)
-        transfer.addWidget(label("Parallel metadata workers", "muted"))
+        self.repair.toggled.connect(self.invalidate_export)
+        settings_layout.addWidget(self.repair)
+        settings_layout.addWidget(label("Parallel metadata workers", "muted"))
         self.worker_count = QComboBox()
         for count in (1, 2, 4, 8, 16):
             self.worker_count.addItem(str(count) + (" (recommended)" if count == 8 else " (experimental)" if count == 16 else ""), count)
         self.worker_count.setCurrentIndex(3)
+        self.worker_count.currentIndexChanged.connect(self.schedule_summary)
         self.worker_count.setToolTip("All worker counts retain full SHA-256 and metadata verification.")
-        transfer.addWidget(self.worker_count)
+        settings_layout.addWidget(self.worker_count)
         self.cached_hashes = QCheckBox("Reuse indexed source hashes")
         self.cached_hashes.setChecked(False)
         self.cached_hashes.setToolTip("Optional: reuse hashes matching device, path, size and mtime. Strict mode rehashes the phone every export.")
-        transfer.addWidget(self.cached_hashes)
-        transfer.addWidget(label("Destination", "muted"))
+        settings_layout.addWidget(self.cached_hashes)
+        settings_layout.addWidget(label("Destination", "muted"))
         destination_row = QVBoxLayout()
         self.destination = QLineEdit(str(ROOT / "exports"))
         self.destination.textChanged.connect(self.schedule_summary)
+        self.destination.textChanged.connect(self.invalidate_export)
         self.destination.textChanged.connect(self.destination.setToolTip)
         self.destination.setToolTip(self.destination.text())
         destination_row.addWidget(self.destination)
         self.browse = button("Browse", "folder", self.browse_destination)
         destination_row.addWidget(self.browse)
-        transfer.addLayout(destination_row)
+        settings_layout.addLayout(destination_row)
         self.summary = label("Scan Android to calculate storage requirements.", "muted")
         self.summary.setWordWrap(True)
-        transfer.addWidget(self.summary)
-        actions = QVBoxLayout()
-        self.export_button = button("Export selected folders", "download", self.start_export, "primary")
-        self.export_button.setEnabled(False)
-        actions.addWidget(self.export_button)
+        settings_layout.addWidget(self.summary)
+        self.hash_button = button("Preload SHA-256 index", "database", self.start_hash)
+        settings_layout.addWidget(self.hash_button)
+        settings_layout.addStretch(1)
+        scroll.setWidget(settings_widget)
+        settings_page.addWidget(scroll, 1)
+
+        transfer_layout = page("Transfer your media", "Review the selection and start the verified export.", "migration")
+        self.transfer_summary = label("", "section")
+        transfer_layout.addWidget(self.transfer_summary)
+        self.export_button = button("Start export / resume", "download", self.start_export, "primary")
         self.cancel = button("Stop safely", "stop", self.stop, "danger")
         self.cancel.setToolTip("Stops scheduling new work and saves completed results.")
-        self.cancel.setEnabled(False)
-        actions.addWidget(self.cancel)
-        self.hash_button = button("Preload SHA-256 index", "shield", self.start_hash)
-        actions.addWidget(self.hash_button)
-        self.report_button = button("Generate metadata CSV", "check", self.start_report)
-        self.report_button.setToolTip("Independently read metadata of every prepared file using ExifTool.")
-        actions.addWidget(self.report_button)
-        self.open_button = button("Open exports", "folder", self.open_exports)
-        actions.addWidget(self.open_button)
-        transfer.addLayout(actions)
-        transfer.addStretch(1)
-        sidebar = QScrollArea()
-        sidebar.setWidgetResizable(True)
-        sidebar.setFrameShape(QFrame.Shape.NoFrame)
-        sidebar.setMinimumWidth(265)
-        sidebar.setWidget(panel)
-        workspace.addWidget(sidebar)
-        workspace.setStretchFactor(0, 4)
-        workspace.setStretchFactor(1, 1)
-        workspace.setSizes([850, 320])
-        layout.addWidget(workspace, 1)
+        actions = QHBoxLayout()
+        actions.addWidget(self.export_button, 2)
+        transfer_layout.addLayout(actions)
+        self.transfer_result = label("No export started in this session.")
+        transfer_layout.addWidget(self.transfer_result)
+        transfer_layout.addStretch(1)
 
+        finish_layout = page("Verify and finish", "Independently audit prepared files before importing them to your iPhone.", "report")
+        self.finish_result = label("No export result yet.", "section")
+        finish_layout.addWidget(self.finish_result)
+        self.report_button = button("Generate full metadata CSV", "report", self.start_report, "primary")
+        self.open_button = button("Open export folder", "folder", self.open_exports)
+        finish_layout.addWidget(self.report_button)
+        finish_layout.addWidget(self.open_button)
+        self.report_result = label("The CSV is saved beside originals and iPhone_Ready.")
+        finish_layout.addWidget(self.report_result)
+        finish_layout.addWidget(label("Test a few prepared photos and videos in Apple Photos before importing the entire library."))
+        finish_layout.addStretch(1)
+
+        activity = QFrame()
+        activity.setObjectName("panel")
+        activity_layout = QVBoxLayout(activity)
+        activity_layout.setContentsMargins(12, 10, 12, 10)
         activity_header = QHBoxLayout()
-        activity_header.addWidget(label("03   Transfer activity", "section"))
+        activity_header.addWidget(label("Activity", "section"))
         activity_header.addStretch()
-        copy_log = button("Copy log", "check", lambda: QApplication.clipboard().setText(self.logs.toPlainText()))
-        activity_header.addWidget(copy_log)
-        layout.addLayout(activity_header)
-        self.live = label("Idle", "muted")
-        self.live.setWordWrap(True)
-        layout.addWidget(self.live)
+        self.log_toggle = button("Show log", "terminal", self.toggle_log)
+        activity_header.addWidget(self.cancel)
+        activity_header.addWidget(self.log_toggle)
+        activity_header.addWidget(button("Copy log", "copy", lambda: QApplication.clipboard().setText(self.logs.toPlainText())))
+        activity_layout.addLayout(activity_header)
+        self.live = label("Idle")
+        activity_layout.addWidget(self.live)
         self.bar = QProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
-        layout.addWidget(self.bar)
+        activity_layout.addWidget(self.bar)
         self.logs = QPlainTextEdit()
         self.logs.setReadOnly(True)
         self.logs.setMaximumBlockCount(3000)
-        self.logs.setFixedHeight(90)
-        self.logs.setPlaceholderText("Scan and export activity will appear here.")
-        layout.addWidget(self.logs)
+        self.logs.setFixedHeight(110)
+        self.logs.hide()
+        activity_layout.addWidget(self.logs)
+        layout.addWidget(activity)
+        footer = QHBoxLayout()
+        self.back_button = button("Back", "back", self.go_back)
+        self.next_button = button("Next", "next", self.go_next, "primary")
+        footer.addWidget(self.back_button)
+        footer.addStretch()
+        self.step_count = label("")
+        footer.addWidget(self.step_count)
+        footer.addWidget(self.next_button)
+        layout.addLayout(footer)
+        self.cancel.setEnabled(False)
         self.selection_summary()
+        self.show_page(0)
+
+    def toggle_log(self):
+        visible = self.logs.isHidden()
+        self.logs.setVisible(visible)
+        self.log_toggle.setText("Hide log" if visible else "Show log")
+
+    def show_page(self, index):
+        self.pages.setCurrentIndex(index)
+        self.refresh_navigation()
+
+    def refresh_navigation(self):
+        index = self.pages.currentIndex()
+        for i, (name, symbol) in enumerate(self.steps):
+            step = self.step_labels[i]
+            step.setText(f"{i+1:02d}   {name}")
+            step.setStyleSheet(
+                "padding: 10px; border-radius: 8px; font-weight: 600; "
+                + ("background: #29466b; color: #ffffff;" if i == index else
+                   "color: #8eddb7;" if i < index else "color: #9aaac1;"))
+        self.step_count.setText(f"Step {index+1} of {len(self.steps)}")
+        selected = any(item.checkState(0) == Qt.CheckState.Checked for item in self.leaves)
+        self.back_button.setEnabled(not self.busy and index > 0)
+        allowed = [self.scan_valid, selected, selected and bool(self.destination.text().strip()), bool(self.last_export), True][index]
+        self.next_button.setEnabled(not self.busy and allowed)
+        self.next_button.setText("Close" if index == 4 else "Next")
+        self.export_button.setEnabled(not self.busy and self.scan_valid and selected)
+        self.hash_button.setEnabled(not self.busy and self.scan_valid and selected)
+        self.report_button.setEnabled(not self.busy)
+
+    def go_back(self):
+        if not self.busy:
+            self.show_page(max(0, self.pages.currentIndex()-1))
+
+    def go_next(self):
+        if self.busy or not self.next_button.isEnabled():
+            return
+        index = self.pages.currentIndex()
+        if index == 4:
+            self.close()
+        else:
+            self.selection_summary()
+            self.show_page(index+1)
 
     def start_hash(self):
         selected = self.selected_paths()
@@ -729,7 +849,11 @@ class Window(QWidget):
             QMessageBox.warning(self, "Privacy", "Choose a directory outside the repository or inside exports.")
             return
         self.bar.setRange(0, len(selected))
-        self.launch(Worker("hash", self.serial, selected, str(root)), self.export_finished)
+        self.launch(Worker("hash", self.serial, selected, str(root)), self.hash_finished)
+
+    def hash_finished(self, message):
+        self.logs.appendPlainText(str(message))
+        QMessageBox.information(self, "Hash index", str(message))
 
     def start_report(self):
         root = Path(self.destination.text()).expanduser().resolve() / "Samsung_Media"
@@ -740,6 +864,8 @@ class Window(QWidget):
         self.launch(Worker("report", destination=str(root)), self.report_finished)
 
     def report_finished(self, message):
+        self.last_report = str(message)
+        self.report_result.setText(self.last_report)
         self.logs.appendPlainText(str(message))
         self.live.setText("Metadata report completed")
         self.bar.setRange(0, 100)
@@ -753,7 +879,15 @@ class Window(QWidget):
         else:
             QMessageBox.information(self, "Exports", "No export folder exists at this destination yet.")
 
+    def invalidate_export(self, *args):
+        self.last_export = ""
+        self.last_report = ""
+        self.transfer_result.setText("Selection or settings changed. Start or resume export.")
+        self.finish_result.setText("No export result for current selection.")
+        self.report_result.setText("The CSV is saved beside originals and iPhone_Ready.")
+
     def select(self, state):
+        self.invalidate_export()
         self.tree.blockSignals(True)
         try:
             for i in range(self.tree.topLevelItemCount()):
@@ -767,6 +901,8 @@ class Window(QWidget):
 
     def launch(self, worker, callback):
         self.worker = worker
+        self.busy = True
+        self.refresh_navigation()
         self.preflight_data = None
         self.scan_button.setEnabled(False)
         self.export_button.setEnabled(False)
@@ -790,6 +926,7 @@ class Window(QWidget):
         worker.start()
 
     def idle(self):
+        self.busy = False
         self.scan_button.setEnabled(True)
         self.export_button.setEnabled(bool(self.groups))
         self.cancel.setEnabled(False)
@@ -807,6 +944,7 @@ class Window(QWidget):
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
         self.selection_summary()
+        self.refresh_navigation()
         if self.worker.job == "preflight":
             if self.preflight_data is not None and not self.worker.isInterruptionRequested():
                 QTimer.singleShot(0, self.confirm_preflight)
@@ -823,6 +961,12 @@ class Window(QWidget):
         self.bar.setValue(current)
 
     def start_scan(self):
+        self.scan_valid = False
+        self.last_export = ""
+        self.last_report = ""
+        self.transfer_result.setText("No export started in this session.")
+        self.finish_result.setText("No export result yet.")
+        self.report_result.setText("The CSV is saved beside originals and iPhone_Ready.")
         self.bar.setRange(0, 0)
         self.launch(Worker("scan"), self.scanned)
 
@@ -855,6 +999,8 @@ class Window(QWidget):
         self.card_values["size"].setText(gib(size))
         self.card_values["free"].setText(available)
         self.summary.setText(f"Selected: {count:,} files\nFresh export: {gib(required)} + working space\nUnknown sizes: {unknown:,}\nOriginal files are never modified.")
+        self.transfer_summary.setText(f"{count:,} files | {gib(size)} media | {self.worker_count.currentData()} workers\nDestination: {self.destination.text()}\nOriginals are verified and preserved.")
+        self.refresh_navigation()
 
     def filter_folders(self, text):
         query = text.casefold().strip()
@@ -872,6 +1018,7 @@ class Window(QWidget):
 
     def scanned(self, result):
         self.serial, model, self.groups, self.stats = result
+        self.scan_valid = bool(self.groups)
         self.tree.blockSignals(True)
         self.leaves = []
         self.folder_totals = {}
@@ -956,12 +1103,17 @@ class Window(QWidget):
         self.launch(Worker("export", serial, selected, dest, repair, self.worker_count.currentData(), self.cached_hashes.isChecked()), self.export_finished)
 
     def export_finished(self, message):
+        self.last_export = str(message)
+        self.transfer_result.setText(self.last_export)
+        self.finish_result.setText(self.last_export)
         self.logs.appendPlainText(str(message))
         QMessageBox.information(self, "Export result", str(message))
 
     def stop(self):
         if self.worker:
             self.worker.requestInterruption()
+            self.live.setText("Stopping safely; finishing active work...")
+            self.cancel.setEnabled(False)
 
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
