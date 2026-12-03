@@ -66,14 +66,8 @@ def read_device_health(serial=None, include_details=False):
     health = parse_battery(fields)
     health["serial"] = serial
     if include_details:
-        try:
-            raw = adb(serial, "shell", "getprop", timeout=10).decode("utf-8", "replace")
-            props = dict(re.findall(r"^\[([^\]]+)\]: \[(.*)\]$", raw, re.MULTILINE))
-            health["model"] = props.get("ro.product.model", "Android device")
-            health["manufacturer"] = props.get("ro.product.manufacturer", "")
-            health["android"] = props.get("ro.build.version.release", "Unknown")
-        except Exception:
-            pass
+        from device_info import read_properties
+        health.update(read_properties(adb, serial))
         try:
             raw = adb(serial, "shell", "df -k /storage/emulated/0", timeout=10).decode("utf-8", "replace")
             columns = raw.strip().splitlines()[-1].split()
@@ -581,7 +575,7 @@ class Worker(QThread):
 class Window(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.3")
+        self.setWindowTitle("Android Media Migrator | Migration Wizard 2.3.1")
         self.resize(1200, 800)
         self.serial = None
         self.groups = {}
@@ -717,7 +711,7 @@ class Window(QWidget):
         self.battery_bar.hide()
         connect_layout.addWidget(self.battery_bar)
         connect_layout.addWidget(label("Recommended starting charge: 50%. Starting at 10% or below is blocked. Scanning is still available."))
-        self.health_button = button("Check device health", "shield", self.poll_health)
+        self.health_button = button("Check device health", "shield", self.refresh_device_health)
         connect_layout.addWidget(self.health_button)
         self.connection_help = label("1. Connect the phone with a USB data cable.\n2. Enable USB debugging and accept the authorization prompt.\n3. Keep the phone connected during migration.")
         connect_layout.addWidget(self.connection_help)
@@ -908,12 +902,18 @@ class Window(QWidget):
         self.health_timer.start()
         QTimer.singleShot(0, self.poll_health)
 
+    def refresh_device_health(self):
+        if self.health_probe is not None:
+            return
+        self.device_details = {}
+        self.poll_health()
+
     def poll_health(self):
         if self.health_probe is not None:
             return
         if self.busy and self.worker and self.worker.job in {"report", "audit", "history"}:
             return
-        self.health_probe = HealthProbe(self.serial if self.scan_valid else None, not self.device_details and not self.busy and self.health_action is None)
+        self.health_probe = HealthProbe(self.serial if self.scan_valid else None, (not self.device_details.get("model") or not self.device_details.get("android") or not self.device_details.get("storage_total")) and not self.busy and self.health_action is None)
         self.health_probe.result.connect(self.health_received)
         self.health_probe.failed.connect(self.health_failed)
         self.health_probe.finished.connect(self.health_probe_finished)
@@ -946,14 +946,18 @@ class Window(QWidget):
         self.health = health
         if self.device_details.get("serial") != health["serial"]:
             self.device_details = {}
-        self.device_details.update({k: v for k, v in health.items() if k not in {"level", "power", "temperature"}})
+        self.device_details.update({k: v for k, v in health.items() if k not in {"level", "power", "temperature", "property_errors"}})
+        for error in health.get("property_errors", []):
+            self.logs.appendPlainText("Device information: " + error)
         details = self.device_details
         model = details.get("model", "Android device")
         maker = details.get("manufacturer", "")
         self.status.setText(f"{maker.title()} {model} | USB debugging authorized" if maker else f"{model} | USB debugging authorized")
         self.connection_help.hide()
         self.device_cards["model"].setText(model)
+        self.device_cards["model"].setToolTip("Manufacturer: " + (maker or "Unknown") + "\nModel: " + model + "\nDevice: " + details.get("device", "Unknown"))
         self.device_cards["android"].setText(details.get("android", "Unknown"))
+        self.device_cards["android"].setToolTip("SDK: " + details.get("sdk", "Unknown") + "\nSecurity patch: " + details.get("patch", "Unknown"))
         self.device_cards["storage"].setText(gib(details["storage_free"]) if "storage_free" in details else "Unknown")
         if "storage_total" in details:
             self.device_cards["storage"].setToolTip("Total: " + gib(details["storage_total"]))
@@ -1370,6 +1374,8 @@ class Window(QWidget):
                 self.leaves.append(child)
             parent.setCheckState(0, Qt.CheckState.Checked)
         self.tree.blockSignals(False)
+        self.device_details["model"] = model
+        self.device_cards["model"].setText(model)
         self.status.setText(f"{model} | {sum(map(len, self.groups.values())):,} media files | {len(self.groups)} folders")
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
@@ -1468,7 +1474,7 @@ if __name__ == "__main__":
     if not ADB.is_file() or not EXIF.is_file():
         QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
         sys.exit(1)
-    print("Launching Migration Wizard 2.3 from:", Path(__file__).resolve(), flush=True)
+    print("Launching Migration Wizard 2.3.1 from:", Path(__file__).resolve(), flush=True)
     window = Window()
     window.show()
     sys.exit(app.exec())
