@@ -5,6 +5,18 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtGui import QPainter
 
 PATHS = {
+    "migration": '<rect x="2" y="3" width="7" height="18" rx="2"/><rect x="15" y="3" width="7" height="18" rx="2"/><path d="M10 9h4m-2-2 2 2-2 2M14 15h-4m2-2-2 2 2 2M5 18h1m12 0h1"/>',
+    "gallery": '<rect x="6" y="3" width="15" height="15" rx="2"/><path d="M3 7v12a2 2 0 0 0 2 2h12M6 14l5-5 4 4 2-2 4 4"/><circle cx="16" cy="7" r="1"/>',
+    "settings": '<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="#172131"/><circle cx="16" cy="12" r="2" fill="#172131"/><circle cx="10" cy="18" r="2" fill="#172131"/>',
+    "report": '<path d="M6 3h8l5 5v13H6zM14 3v6h5M9 13h7M9 17h7"/><path d="m2 13 1 1 2-3"/>',
+    "database": '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/>',
+    "back": '<path d="M20 12H4m7-7-7 7 7 7"/>',
+    "next": '<path d="M4 12h16m-7-7 7 7-7 7"/>',
+    "expand": '<path d="m6 8 6-5 6 5M6 16l6 5 6-5"/>',
+    "collapse": '<path d="m6 3 6 5 6-5M6 21l6-5 6 5"/>',
+    "terminal": '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 8 4 4-4 4m6 0h4"/>',
+    "copy": '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/>',
+    "complete": '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
     "phone": '<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/>',
     "scan": '<path d="M4 8V4h4m8 0h4v4m0 8v4h-4m-8 0H4v-4M3 12h18"/>',
     "check": '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="m7 12 3 3 7-7"/>',
@@ -96,4 +108,13 @@ QToolTip { background: #23354d; color: white; border: 1px solid #526c90; padding
 QScrollBar:vertical { background: #142031; width: 10px; }
 QScrollBar::handle:vertical { background: #435570; min-height: 24px; border-radius: 5px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+"""
+
+STYLE += """
+QLabel#pageTitle { font-size: 24px; font-weight: 700; color: #f5f8ff; }
+QComboBox { background: #101a28; border: 1px solid #30415a; border-radius: 8px; padding: 9px 12px; }
+QComboBox:hover { border-color: #638cc8; }
+QComboBox QAbstractItemView { background: #172131; selection-background-color: #29466b; color: #e7edf7; }
+QProgressBar { min-height: 22px; }
+QStackedWidget { border: none; }
 """
