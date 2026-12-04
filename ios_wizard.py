@@ -1,9 +1,11 @@
 from pathlib import Path
 import sys
 import time
+import re
+from datetime import datetime, timedelta
 from PySide6.QtCore import QProcess, QTimer
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QPushButton, QPlainTextEdit,
-                               QMessageBox, QSpinBox)
+                               QMessageBox, QSpinBox, QProgressBar)
 ROOT = Path(__file__).resolve().parent
 
 class SourceSelector(QWidget):
@@ -13,7 +15,7 @@ class SourceSelector(QWidget):
         self.adb, self.exif = adb, exif
         self.child = None
         self.process = None
-        self.setWindowTitle("Media Migrator 3.2 - Source selection")
+        self.setWindowTitle("Media Migrator 3.3 - Source selection")
         self.resize(820, 650)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Select source device"))
@@ -25,7 +27,7 @@ class SourceSelector(QWidget):
         self.scan = QPushButton("Scan iPhone media inventory")
         self.scan.clicked.connect(lambda: self.run("scan"))
         layout.addWidget(self.scan)
-        layout.addWidget(QLabel("Pilot file limit (0 = all; 32-file staging batches)"))
+        layout.addWidget(QLabel("Pilot file limit (0 = all; 64-file staging batches)"))
         self.limit = QSpinBox()
         self.limit.setRange(0, 1000000)
         self.limit.setValue(20)
@@ -35,6 +37,14 @@ class SourceSelector(QWidget):
         layout.addWidget(self.import_button)
         self.status = QLabel("Idle")
         layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        self.eta_label = QLabel("Estimated finish: awaiting comparison")
+        layout.addWidget(self.eta_label)
+        self.totals_label = QLabel("Copied: 0 | Compared: 0")
+        layout.addWidget(self.totals_label)
         self.stop_scan = QPushButton("Stop safely")
         self.stop_scan.setEnabled(False)
         self.stop_scan.clicked.connect(self.cancel_scan)
@@ -60,7 +70,7 @@ class SourceSelector(QWidget):
 
     def start_import(self):
         if self.limit.value() == 0:
-            answer = QMessageBox.question(self, "Full comparison", "All exposed media will be read over USB in 32-file staging batches. Existing verified copies are not retained twice. Ensure sufficient free space for unmatched files. Continue?")
+            answer = QMessageBox.question(self, "Full comparison", "All exposed media will be read over USB in 64-file staging batches. Existing verified copies are not retained twice. Ensure sufficient free space for unmatched files. Continue?")
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self.run("import")
@@ -77,6 +87,11 @@ class SourceSelector(QWidget):
         self.session = None
         self.stop_pending = False
         self.log_buffer = ""
+        self.total_files = self.copied_files = self.compared_files = 0
+        self.progress.setRange(0, 0)
+        self.eta_label.setText("Estimated finish: awaiting inventory and first comparison batch")
+        self.totals_label.setText("Copied: 0 | Compared: 0")
+        self.last_eta = None
         self.timer.start()
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -104,16 +119,46 @@ class SourceSelector(QWidget):
                 self.log_buffer += decoded
                 while "\n" in self.log_buffer:
                     line, self.log_buffer = self.log_buffer.split("\n", 1)
+                    self.handle_progress(line.strip())
                     if line.startswith("Session: "):
                         self.session = Path(line[9:].strip())
                         if self.stop_pending:
                             (self.session / "stop.request").touch()
 
+    def handle_progress(self, line):
+        match = re.match(r"Inventory: (\d+) media files", line)
+        if match:
+            self.total_files = int(match.group(1))
+            self.progress.setRange(0, max(1,self.total_files))
+            self.progress.setValue(self.total_files if self.mode == "scan" else 0)
+        match = re.match(r"(\d+)/(\d+) SIZE_CHECKED ", line)
+        if match:
+            self.copied_files, self.total_files = map(int,match.groups())
+        match = re.fullmatch(r"PROGRESS (\d+) (\d+) ([\d.]+) ([\d.]+)",line)
+        if match:
+            done,total,rate,eta = match.groups()
+            self.compared_files, self.total_files = int(done),int(total)
+            self.progress.setRange(0,max(1,self.total_files))
+            self.progress.setValue(self.compared_files)
+            self.last_eta = (float(rate),float(eta),time.monotonic())
+        if line.startswith("Comparison totals:"):
+            self.totals_label.setText(f"Copied: {self.copied_files:,} | Compared: {self.compared_files:,} | {line}")
+        elif match:
+            self.totals_label.setText(f"Copied: {self.copied_files:,} | Compared: {self.compared_files:,}")
+ 
     def heartbeat(self):
         elapsed = int(time.monotonic() - self.started_at)
         silence = int(time.monotonic() - self.last_output)
         warning = " | No recent scanner response; may be waiting on USB" if silence >= 30 else ""
         self.status.setText(f"{self.mode}: {elapsed}s elapsed | Last output: {silence}s ago{warning}")
+        if self.last_eta is not None:
+            rate, eta, measured = self.last_eta
+            # Keep estimate anchored to the last completed comparison batch.
+            finish = datetime.now() + timedelta(seconds=max(0,eta-(time.monotonic()-measured)))
+            remaining = max(0,int(eta-(time.monotonic()-measured)))
+            hours, rem = divmod(remaining,3600)
+            minutes, seconds = divmod(rem,60)
+            self.eta_label.setText(f"{rate:.2f} files/s | Remaining: {hours}h {minutes}m {seconds}s | Estimated finish: {finish:%d.%m. %H:%M} (last batch estimate)")
 
     def cancel_scan(self):
         if self.process is not None:
@@ -141,6 +186,13 @@ class SourceSelector(QWidget):
         self.timer.stop()
         self.stop_scan.setEnabled(False)
         self.status.setText(f"Finished (exit code {code})")
+        if code == 0:
+            self.eta_label.setText("Completed successfully")
+        else:
+            self.eta_label.setText("Stopped or incomplete; see log")
+            if self.progress.maximum() == 0:
+                self.progress.setRange(0,100)
+                self.progress.setValue(0)
         self.process.deleteLater()
         self.process = None
         self.scan.setEnabled(True)
