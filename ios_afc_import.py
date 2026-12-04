@@ -13,12 +13,16 @@ from pathlib import Path, PurePosixPath
 from pymobiledevice3.usbmux import list_devices
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.afc import AfcService
-from ios_compare import EXT, compare, write_reports
+from ios_compare import EXT
+from ios_ram_compare import RamCompare
+from concurrent.futures import ThreadPoolExecutor
+import psutil
 
 ROOT = Path(__file__).resolve().parent
 CHUNK = 4 * 1024 * 1024
-BATCH = 64
-BYTE_LIMIT = 256 * 1024 * 1024
+BATCH = 256
+BYTE_LIMIT = min(1024 * 1024 * 1024, max(64 * 1024 * 1024, psutil.virtual_memory().available // 8))
+FILE_RAM_LIMIT = 64 * 1024 * 1024
 RESERVE = 512 * 1024 * 1024
 
 def safe_relative(remote):
@@ -93,10 +97,7 @@ async def main(args):
         return 3 if unknown else 0
     staging=session/"staging"
     staging.mkdir()
-    journal=session/"usb_results.csv"
-    headers=["relative","size","path","sha256","status"]
-    with journal.open("w",encoding="utf-8-sig",newline="") as stream:
-        csv.writer(stream).writerow(headers)
+    print(f"RAM buffer: up to two {BYTE_LIMIT/2**20:.0f} MiB batches; files over 64 MiB use disk",flush=True)
     batches=[]
     batch=[]
     size_sum=0
@@ -110,11 +111,11 @@ async def main(args):
     if batch:
         batches.append(batch)
     started=time.monotonic()
-    cursor={}
     copied=0
     compared=0
     transferred=0
     verified_bytes=0
+    usb_seconds=0.0
 
     async def download(afc,row):
         remote,relative,size,mtime=row
@@ -124,33 +125,51 @@ async def main(args):
         target=staging/relative
         if not target.resolve().is_relative_to(staging.resolve()):
             raise RuntimeError("Unsafe staging path")
-        target.parent.mkdir(parents=True,exist_ok=True)
-        partial=target.with_name(target.name+".partial")
+        use_ram=size<=FILE_RAM_LIMIT and psutil.virtual_memory().available>1024*1024*1024
+        if use_ram:
+            source=bytearray()
+            stream=None
+        else:
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if shutil.disk_usage(staging).free<size+RESERVE:
+                raise RuntimeError("Insufficient disk space for large media")
+            source=target.with_name(target.name+".partial")
+            stream=source.open("xb")
         h=hashlib.sha256()
         received=0
-        handle=await afc.fopen(remote,"r")
         try:
-            with partial.open("xb") as stream:
+            handle=await afc.fopen(remote,"r")
+            try:
                 while received<size:
                     data=await afc.fread(handle,min(CHUNK,size-received))
                     if not data:
                         raise RuntimeError(f"Unexpected EOF: {remote}")
-                    stream.write(data)
+                    if stream is None:
+                        source.extend(data)
+                    else:
+                        stream.write(data)
                     received+=len(data)
                     h.update(data)
+            finally:
+                await afc.fclose(handle)
+            if stream is not None:
                 stream.flush()
                 os.fsync(stream.fileno())
         finally:
-            await afc.fclose(handle)
+            if stream is not None:
+                stream.close()
         after=await afc.stat(remote)
         if received!=size or int(after["st_size"])!=size or after.get("st_mtime")!=mtime:
             raise RuntimeError(f"Media changed during read: {remote}")
-        if target.exists():
-            raise RuntimeError("Staging collision")
-        partial.rename(target)
-        if hasattr(mtime,"timestamp"):
-            os.utime(target,(mtime.timestamp(),mtime.timestamp()))
-        return [str(relative),size,str(target),h.hexdigest(),"SIZE_CHECKED"]
+        if stream is not None:
+            if target.exists():
+                raise RuntimeError("Staging collision")
+            source.rename(target)
+            source=target
+            from ios_compare import digest
+            if await asyncio.to_thread(digest,source)!=h.hexdigest():
+                raise RuntimeError("Large staged media checksum mismatch")
+        return (relative,size,h.hexdigest(),source,mtime)
 
     async def worker(afc,queue,results):
         while not queue.empty():
@@ -158,61 +177,76 @@ async def main(args):
             results.append(await asyncio.wait_for(download(afc,row),timeout=900))
 
     from contextlib import AsyncExitStack
+    loop=asyncio.get_running_loop()
+    coordinator=ThreadPoolExecutor(max_workers=1)
+    engine=None
     pending=None
-    async def reconcile(done,bytes_done):
+    async def reconcile(items,done,bytes_done):
         nonlocal compared,verified_bytes
-        await asyncio.to_thread(compare,session,args.android.resolve(),output/"originals",
-                                cursor=cursor,final=False,upto=done,workers=4)
+        tick=time.monotonic()
+        await loop.run_in_executor(coordinator,engine.batch,items)
         compared=done
         verified_bytes=bytes_done
         elapsed=max(.001,time.monotonic()-started)
         rate=done/elapsed
         eta=max((total-done)/rate,(total_bytes-verified_bytes)*elapsed/max(1,verified_bytes))
+        print(f"Comparison batch duration: {time.monotonic()-tick:.2f}s",flush=True)
         print(f"VERIFIED_BYTES {verified_bytes}",flush=True)
         print(f"PROGRESS {done} {total} {rate:.4f} {eta:.1f}",flush=True)
 
     try:
+        engine=await loop.run_in_executor(coordinator,RamCompare,session,args.android.resolve(),output/"originals")
+        started=time.monotonic()
         async with AsyncExitStack() as stack:
             connections=[]
             for _ in range(4):
                 lockdown=await stack.enter_async_context(await create_using_usbmux(udid,connection_type="USB"))
                 connections.append(await stack.enter_async_context(AfcService(lockdown)))
-            print("AFC active: 4 USB connections, 4 verification workers",flush=True)
+            print("AFC active: 4 USB connections, 4 verification workers, RAM-first processing",flush=True)
             for batch in batches:
                 if stop.exists():
                     break
-                needed=sum(row[2] for row in batch)
-                if shutil.disk_usage(session).free < needed*2+RESERVE:
-                    raise RuntimeError("Insufficient disk space for staging and verified backup.")
+                if pending is not None and pending.done():
+                    await pending
                 queue=asyncio.Queue()
                 for row in batch:
                     queue.put_nowait(row)
                 results=[]
+                tick=time.monotonic()
+                failure=None
                 try:
                     async with asyncio.TaskGroup() as group:
                         for afc in connections:
                             group.create_task(worker(afc,queue,results))
-                finally:
-                    if results:
-                        with journal.open("a",encoding="utf-8",newline="") as stream:
-                            csv.writer(stream).writerows(results)
-                            stream.flush()
-                            os.fsync(stream.fileno())
-                        copied+=len(results)
-                        transferred+=sum(row[1] for row in results)
-                        print(f"{copied}/{total} SIZE_CHECKED AFC batch",flush=True)
-                        print(f"TRANSFERRED_BYTES {transferred}",flush=True)
-                        print(f"THROUGHPUT {transferred/1e6/max(.001,time.monotonic()-started):.2f}",flush=True)
+                except Exception as exc:
+                    failure=exc
+                usb_seconds+=time.monotonic()-tick
                 if pending is not None:
                     await pending
-                pending=asyncio.create_task(reconcile(copied,transferred))
+                    pending=None
+                if results:
+                    copied+=len(results)
+                    transferred+=sum(row[1] for row in results)
+                    print(f"{copied}/{total} SIZE_CHECKED AFC batch",flush=True)
+                    print(f"TRANSFERRED_BYTES {transferred}",flush=True)
+                    print(f"THROUGHPUT {transferred/1e6/max(.001,usb_seconds):.2f}",flush=True)
+                    pending=asyncio.create_task(reconcile(results,copied,transferred))
+                if failure is not None:
+                    if pending is not None:
+                        await pending
+                    raise failure
             if pending is not None:
                 await pending
     finally:
-        if pending is not None:
-            await pending
-        await asyncio.to_thread(compare,session,args.android.resolve(),output/"originals",
-                                cursor=cursor,final=True,workers=4)
+        try:
+            if pending is not None:
+                await pending
+        finally:
+            try:
+                if engine is not None:
+                    await loop.run_in_executor(coordinator,engine.close)
+            finally:
+                coordinator.shutdown(wait=True)
     if stop.exists():
         print("Stopped safely. Completed backups retained.",flush=True)
         return 2
