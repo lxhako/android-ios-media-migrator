@@ -10,6 +10,10 @@ import ssl
 import time
 import uuid
 import threading
+import re
+import subprocess
+import shutil
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlencode
@@ -87,10 +91,65 @@ def request(ip, port, endpoint, payload=None, file=None, fingerprint=None):
     finally:
         conn.close()
 
+def yearly_sample(files, root, exiftool, end_year):
+    images = [p for p in files if p.suffix.lower() not in {".mp4", ".mov", ".m4v"}]
+    if not images:
+        return []
+    executable = exiftool or shutil.which("exiftool") or str(Path(__file__).parent / "tools/exiftool/exiftool.exe")
+    print("Reading capture dates for yearly photo sample...", flush=True)
+    command = [executable, "-j", "-r", "-DateTimeOriginal", "-CreateDate"]
+    for ext in sorted(EXT - {".mp4", ".mov", ".m4v"}):
+        command.extend(["-ext", ext.lstrip(".")])
+    command.append(str(root))
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode not in (0, 1) or not result.stdout.strip():
+        raise RuntimeError("ExifTool scan failed: " + result.stderr[-1000:])
+    if result.stderr.strip():
+        print("ExifTool diagnostics:", result.stderr[-1000:], flush=True)
+    records = {str(Path(row["SourceFile"]).resolve()).casefold(): row for row in json.loads(result.stdout)}
+    groups = defaultdict(list)
+    for path in images:
+        row = records.get(str(path.resolve()).casefold(), {})
+        date = None
+        source = "mtime fallback"
+        for tag in ("DateTimeOriginal", "CreateDate"):
+            match = re.match(r"^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})", str(row.get(tag, "")))
+            if match:
+                try:
+                    date = datetime(*map(int, match.groups()))
+                    source = tag
+                    break
+                except ValueError:
+                    pass
+        if date is None:
+            date = datetime.fromtimestamp(path.stat().st_mtime)
+        if 1900 <= date.year <= end_year:
+            groups[date.year].append((date, path, source))
+    selected = []
+    for year, entries in sorted(groups.items()):
+        entries.sort(key=lambda x: (x[0], str(x[1])))
+        first = entries[0]
+        selected.append(first)
+        first_hash = digest(first[1])
+        for candidate in reversed(entries[1:]):
+            if digest(candidate[1]) != first_hash:
+                selected.append(candidate)
+                break
+    selected.sort(key=lambda x: (x[0], str(x[1])))
+    print("Yearly sample (oldest first; dates with fallback marked):", flush=True)
+    for date, path, source in selected:
+        print(f"{date.isoformat(' ')} | {source} | {path.relative_to(root)}", flush=True)
+    print(f"Selected {len(selected)} photos from {len(groups)} years.", flush=True)
+    return [path for date, path, source in selected]
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, default=Path(__file__).parent / "exports/Samsung_Media/iPhone_Ready")
     p.add_argument("--ip", required=True)
+    p.add_argument("--yearly-test", action="store_true", help="Select up to two distinct photos per available year")
+    p.add_argument("--end-year", type=int, default=2026)
+    p.add_argument("--exiftool")
+    p.add_argument("--session", default="default", help="Separate transfer history; use a new name only for a fresh import")
     p.add_argument("--port", type=int, default=53317)
     p.add_argument("--batch", type=int, default=100)
     p.add_argument("--limit", type=int, default=10, help="0 means entire selection")
@@ -102,6 +161,16 @@ def main():
     p.add_argument("--yes", action="store_true", help="Skip prompts only with pinned receiver certificate")
     p.add_argument("--receiver-fingerprint")
     args = p.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", args.session):
+        p.error("Invalid session name")
+    if args.yearly_test:
+        if args.session == "default":
+            p.error("Yearly test requires a separate --session name")
+        if args.exclude_whatsapp or args.exclude_folder:
+            p.error("Yearly test includes all folders")
+        args.workers = 1
+        args.batch = 1
+        args.limit = 0
     address = ipaddress.ip_address(args.ip)
     if address.version != 4 or not address.is_private or address.is_loopback or address.is_link_local:
         p.error("Use your iPhone private IPv4 address on your trusted LAN")
@@ -135,6 +204,8 @@ def main():
         if path.stat().st_size:
             files.append(path)
     files.sort()
+    if args.yearly_test:
+        files = yearly_sample(files, root, args.exiftool, args.end_year)
     print(f"Found {len(files):,} supported files; {sum(x.stat().st_size for x in files)/1024**3:.2f} GiB")
     base = "/api/localsend/v2/"
     client_identity()
@@ -147,7 +218,8 @@ def main():
         raise SystemExit("Expected a mobile receiver")
     if not args.yes and input("Confirm this is your iPhone on your trusted network (yes): ").strip().lower() != "yes":
         return
-    db = sqlite3.connect(Path(__file__).parent / "exports/Samsung_Media/iphone_transfer.sqlite3")
+    db_name = "iphone_transfer.sqlite3" if args.session == "default" else f"iphone_transfer_{args.session}.sqlite3"
+    db = sqlite3.connect(Path(__file__).parent / "exports/Samsung_Media" / db_name)
     db.execute("CREATE TABLE IF NOT EXISTS transfers (receiver TEXT, path TEXT, digest TEXT, status TEXT, updated TEXT, PRIMARY KEY(receiver,path,digest))")
     db.commit()
     pending = []
@@ -159,6 +231,9 @@ def main():
         key = str(path.resolve())
         old = db.execute("SELECT status FROM transfers WHERE receiver=? AND path=? AND digest=?", (fp,key,h)).fetchone()
         if old:
+            if args.yearly_test and old[0] == "uncertain":
+                db.close()
+                raise SystemExit("Uncertain previous upload. Check Photos before restarting with a fresh session.")
             continue
         if args.deduplicate:
             if h in seen or db.execute("SELECT 1 FROM transfers WHERE receiver=? AND digest=? AND status='acknowledged'",(fp,h)).fetchone():
@@ -253,7 +328,7 @@ def main():
                 except Exception:
                     pass
                 raise
-            time.sleep(1)
+            time.sleep(2 if args.yearly_test else 1)
     finally:
         print(f"Acknowledged {count} files this run. Verify in Apple Photos.")
         db.close()
