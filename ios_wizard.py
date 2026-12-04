@@ -4,10 +4,12 @@ import time
 import re
 import os
 import ast
+import csv
+import codecs
 from datetime import datetime, timedelta
-from PySide6.QtCore import QProcess, QTimer
+from PySide6.QtCore import QProcess, QTimer, QProcessEnvironment
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QPushButton, QPlainTextEdit,
-                               QMessageBox, QSpinBox, QProgressBar, QComboBox, QHBoxLayout, QGridLayout, QFrame)
+                               QMessageBox, QSpinBox, QProgressBar, QComboBox, QHBoxLayout, QGridLayout, QFrame, QTabWidget)
 ROOT = Path(__file__).resolve().parent
 
 class SourceSelector(QWidget):
@@ -18,7 +20,7 @@ class SourceSelector(QWidget):
         self.child = None
         self.process = None
         self.setWindowTitle("Media Migrator 4.0")
-        self.resize(960, 760)
+        self.resize(1040, 850)
         self.setStyleSheet("""
             QWidget { background: #101827; color: #e5edf8; font-size: 13px; }
             QFrame#panel { background: #192537; border: 1px solid #2e4059; border-radius: 12px; }
@@ -45,7 +47,8 @@ class SourceSelector(QWidget):
         heading.addWidget(self.android_button)
         layout.addLayout(heading)
         layout.addWidget(QLabel("iPhone backup and duplicate review | Read-only device access"))
-        controls = QFrame(objectName="panel")
+        controls = QFrame()
+        controls.setObjectName("panel")
         grid = QGridLayout(controls)
         grid.setContentsMargins(16,16,16,16)
         grid.addWidget(QLabel("Transfer engine"),0,0)
@@ -68,10 +71,11 @@ class SourceSelector(QWidget):
         layout.addWidget(controls)
         layout.addWidget(QLabel("Connect an unlocked iPhone, trust this PC and keep original media formats."))
         panel = QFrame(objectName="panel")
+        panel.setObjectName("panel")
         stats = QGridLayout(panel)
         stats.setContentsMargins(16,16,16,16)
         self.metrics = {}
-        for i,(key,label) in enumerate([("files","Files verified"),("speed","Files / second"),("mb","USB MB / second"),("matches","Existing backups"),("new","New backups"),("eta","Remaining time")]):
+        for i,(key,label) in enumerate([("files","Files verified"),("speed","Files / second"),("mb","USB MB / second"),("matches","Existing backups"),("new","New backups"),("eta","Remaining time"),("left","Files remaining"),("percent","Progress remaining"),("data","Data verified"),("elapsed","Elapsed time"),("duplicates","Exact duplicate groups"),("errors","Errors / warnings")]):
             box = QVBoxLayout()
             box.addWidget(QLabel(label))
             value=QLabel("0" if key in ("files","matches","new") else "-")
@@ -80,16 +84,16 @@ class SourceSelector(QWidget):
             box.addWidget(value)
             stats.addLayout(box,i//3,i%3)
         self.status = QLabel("Ready to connect")
-        stats.addWidget(self.status,2,0,1,3)
+        stats.addWidget(self.status,4,0,1,3)
         self.progress = QProgressBar()
         self.progress.setRange(0,100)
         self.progress.setValue(0)
-        stats.addWidget(self.progress,3,0,1,3)
+        stats.addWidget(self.progress,5,0,1,3)
         self.eta_label = QLabel("Estimated finish: awaiting comparison")
-        stats.addWidget(self.eta_label,4,0,1,3)
+        stats.addWidget(self.eta_label,6,0,1,3)
         self.totals_label = QLabel("Copied: 0 | Compared: 0")
         self.totals_label.setWordWrap(True)
-        stats.addWidget(self.totals_label,5,0,1,3)
+        stats.addWidget(self.totals_label,7,0,1,3)
         layout.addWidget(panel)
         actions=QHBoxLayout()
         self.stop_scan=QPushButton("Stop safely")
@@ -110,18 +114,25 @@ class SourceSelector(QWidget):
         self.log=QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(4000)
-        self.log.hide()
-        layout.addWidget(self.log,1)
-        layout.addStretch()
+        self.errors = QPlainTextEdit()
+        self.errors.setReadOnly(True)
+        self.errors.setMaximumBlockCount(4000)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.log,"Activity log")
+        self.tabs.addTab(self.errors,"Errors and warnings")
+        layout.addWidget(self.tabs,1)
+        self.toggle_log.setChecked(True)
         layout.addWidget(QLabel("Only missing media is saved. Duplicate reports are review-only. Nothing is deleted from the iPhone."))
         self.session=None
+        self.log_path=None
+        self.error_path=None
 
     def show_log(self, checked):
-        self.log.setVisible(checked)
+        self.tabs.setVisible(checked)
         self.toggle_log.setText("Hide detailed log" if checked else "Show detailed log")
 
     def open_reports(self):
-        path=self.session or ROOT/"exports/iPhone_Media/Reports"
+        path=self.session or (self.log_path.parent if self.log_path else ROOT/"exports/iPhone_Media/Reports")
         path.mkdir(parents=True,exist_ok=True)
         os.startfile(str(path))
 
@@ -159,6 +170,19 @@ class SourceSelector(QWidget):
         self.session = None
         self.stop_pending = False
         self.log_buffer = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.log.clear()
+        self.errors.clear()
+        self.error_count = 0
+        self.trace_active = False
+        self.total_bytes = self.verified_bytes = self.transferred_bytes = 0
+        log_dir = ROOT / "exports/iPhone_Media/Reports" / ("Activity_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
+        log_dir.mkdir(parents=True,exist_ok=True)
+        self.log_path = log_dir / "activity.log"
+        self.error_path = log_dir / "errors.log"
+        self.log_path.touch()
+        self.error_path.touch()
+        self.metrics["errors"].setText("0")
         self.total_files = self.copied_files = self.compared_files = 0
         self.progress.setRange(0, 0)
         self.eta_label.setText("Estimated finish: awaiting inventory and first comparison batch")
@@ -167,6 +191,9 @@ class SourceSelector(QWidget):
         self.comparison_totals = ""
         self.timer.start()
         self.process = QProcess(self)
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("PYTHONIOENCODING", "utf-8")
+        self.process.setProcessEnvironment(environment)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.process.readyReadStandardOutput.connect(self.read_log)
         self.process.finished.connect(self.finished)
@@ -185,21 +212,39 @@ class SourceSelector(QWidget):
         else:
             self.process.start(sys.executable, ["-u", str(ROOT / "ios_import.py"), "--mode", mode, "--limit", str(self.limit.value())])
 
+    def record_line(self, line, force_error=False):
+        self.log.appendPlainText(line)
+        if self.log_path:
+            with self.log_path.open("a",encoding="utf-8") as stream:
+                stream.write(line+"\n")
+        if "Traceback (most recent call last)" in line:
+            self.trace_active=True
+        flagged=force_error or bool(re.search(r"(?i)\b(error|exception|warning|failed|incomplete|unsupported)\b",line)) and not line.startswith("Inventory:")
+        if flagged and not self.trace_active:
+            self.error_count+=1
+        elif "Traceback (most recent call last)" in line:
+            self.error_count+=1
+        if flagged or self.trace_active:
+            self.errors.appendPlainText(line)
+            if self.error_path:
+                with self.error_path.open("a",encoding="utf-8") as stream:
+                    stream.write(line+"\n")
+            self.metrics["errors"].setText(str(self.error_count))
+        self.handle_progress(line.strip())
+        if line.startswith("Session: "):
+            self.session=Path(line[9:].strip())
+            if self.stop_pending:
+                (self.session/"stop.request").touch()
+
     def read_log(self):
         if self.process:
-            data = bytes(self.process.readAllStandardOutput())
+            data=bytes(self.process.readAllStandardOutput())
             if data:
-                self.last_output = time.monotonic()
-                decoded = data.decode("utf-8", "replace")
-                self.log.appendPlainText(decoded.rstrip())
-                self.log_buffer += decoded
+                self.last_output=time.monotonic()
+                self.log_buffer+=self.decoder.decode(data)
                 while "\n" in self.log_buffer:
-                    line, self.log_buffer = self.log_buffer.split("\n", 1)
-                    self.handle_progress(line.strip())
-                    if line.startswith("Session: "):
-                        self.session = Path(line[9:].strip())
-                        if self.stop_pending:
-                            (self.session / "stop.request").touch()
+                    line,self.log_buffer=self.log_buffer.split("\n",1)
+                    self.record_line(line.rstrip("\r"))
 
     def handle_progress(self, line):
         match = re.match(r"Inventory: (\d+) media files", line)
@@ -229,12 +274,23 @@ class SourceSelector(QWidget):
                 self.metrics["new"].setText(format(totals.get("NEW_BACKUP",0),","))
             except (ValueError,SyntaxError,AttributeError):
                 pass
+        if line.startswith("DATA_TOTAL "):
+            self.total_bytes=int(line.split()[1])
+        if line.startswith("VERIFIED_BYTES "):
+            self.verified_bytes=int(line.split()[1])
+        if line.startswith("TRANSFERRED_BYTES "):
+            self.transferred_bytes=int(line.split()[1])
+        if self.total_bytes:
+            self.metrics["data"].setText(f"{self.verified_bytes/1e9:.2f} / {self.total_bytes/1e9:.2f} GB")
         if self.total_files:
+            self.metrics["left"].setText(f"{max(0,self.total_files-self.compared_files):,}")
+            self.metrics["percent"].setText(f"{100*(1-self.compared_files/self.total_files):.2f}%")
             self.totals_label.setText(f"Copied: {self.copied_files:,} | Compared: {self.compared_files:,} / {self.total_files:,} | {self.comparison_totals}")
  
     def heartbeat(self):
         elapsed = int(time.monotonic() - self.started_at)
         silence = int(time.monotonic() - self.last_output)
+        self.metrics["elapsed"].setText(f"{elapsed//3600}h {(elapsed%3600)//60}m {elapsed%60}s")
         warning = " | No recent scanner response; may be waiting on USB" if silence >= 30 else ""
         self.status.setText(f"{self.mode}: {elapsed}s elapsed | Last output: {silence}s ago{warning}")
         if self.last_eta is not None:
@@ -264,7 +320,7 @@ class SourceSelector(QWidget):
 
     def process_error(self, error):
         if self.process:
-            self.log.appendPlainText(self.process.errorString())
+            self.record_line(self.process.errorString(),force_error=True)
             if self.process.state() == QProcess.ProcessState.NotRunning:
                 self.finished(-1)
 
@@ -272,7 +328,20 @@ class SourceSelector(QWidget):
         if self.process is None:
             return
         self.read_log()
-        self.log.appendPlainText(f"Process finished: {code}")
+        self.log_buffer += self.decoder.decode(b"",final=True)
+        if self.log_buffer.strip():
+            self.record_line(self.log_buffer.strip())
+        self.record_line(f"Process finished: {code}",force_error=code not in (0,2))
+        if self.session and self.session.is_dir():
+            import shutil
+            for source in (self.log_path,self.error_path):
+                if source and source.is_file():
+                    shutil.copy2(source,self.session/source.name)
+            report=self.session/"exact_duplicates.csv"
+            if report.is_file():
+                with report.open(encoding="utf-8-sig",newline="") as stream:
+                    groups={row["group_hash"] for row in csv.DictReader(stream)}
+                self.metrics["duplicates"].setText(f"{len(groups):,}")
         self.timer.stop()
         self.stop_scan.setEnabled(False)
         self.status.setText(f"Finished (exit code {code})")
@@ -292,6 +361,8 @@ class SourceSelector(QWidget):
         self.android_button.setEnabled(True)
         if code != 0:
             self.toggle_log.setChecked(True)
+            if code != 2:
+                self.tabs.setCurrentWidget(self.errors)
         elif self.mode == "import":
             self.metrics["eta"].setText("Complete")
 
