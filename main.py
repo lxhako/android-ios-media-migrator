@@ -1517,10 +1517,7 @@ if __name__ == "__main__":
     palette.setColor(QPalette.ColorRole.Highlight, QColor("#376fd4"))
     palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
     app.setPalette(palette)
-    if not ADB.is_file() or not EXIF.is_file():
-        QMessageBox.critical(None, "Missing tools", "Install ADB and ExifTool under tools/ as documented.")
-        sys.exit(1)
-    print("Launching Migration Wizard 2.4 from:", Path(__file__).resolve(), flush=True)
-    window = Window()
+    from ios_wizard import SourceSelector
+    window = SourceSelector(Window, ADB, EXIF)
     window.show()
     sys.exit(app.exec())
