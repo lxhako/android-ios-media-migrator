@@ -299,6 +299,11 @@ def main():
     db = sqlite3.connect(Path(__file__).parent / "exports/Samsung_Media" / db_name)
     db.execute("CREATE TABLE IF NOT EXISTS transfers (receiver TEXT, path TEXT, digest TEXT, status TEXT, updated TEXT, PRIMARY KEY(receiver,path,digest))")
     db.commit()
+    if args.chronological:
+        receivers = db.execute("SELECT DISTINCT receiver FROM transfers").fetchall()
+        if any(row[0] != fp for row in receivers):
+            db.close()
+            raise SystemExit("Receiver certificate differs from saved session. Verify receiver before proceeding; do not start a new session blindly.")
     pending = []
     seen = set()
     for index, path in enumerate(files, 1):
@@ -310,7 +315,7 @@ def main():
         if old:
             if (args.yearly_test or args.chronological) and old[0] == "uncertain":
                 db.close()
-                raise SystemExit("Uncertain previous upload. Check Photos before restarting with a fresh session.")
+                raise SystemExit("Uncertain previous upload. Check Photos and reconcile the existing session before resuming. Do not start a fresh session.")
             continue
         if args.deduplicate:
             if h in seen or db.execute("SELECT 1 FROM transfers WHERE receiver=? AND digest=? AND status='acknowledged'",(fp,h)).fetchone():
@@ -335,8 +340,26 @@ def main():
     total_bytes = sum(path.stat().st_size for path,h in pending)
     print(f"Uploading with {args.workers} worker(s)", flush=True)
     upload_connection = None
+    stop_requested = threading.Event()
+    if args.chronological:
+        def keyboard_control():
+            import msvcrt
+            while not stop_requested.is_set():
+                if msvcrt.kbhit():
+                    key = msvcrt.getwch().lower()
+                    if key == "p":
+                        stop_requested.set()
+                        print("\nPause requested. Finishing current upload and saving progress.", flush=True)
+                        return
+                time.sleep(0.1)
+        import os
+        if os.name == "nt":
+            print("Press P to pause safely and exit. Resume by running the same command.", flush=True)
+            threading.Thread(target=keyboard_control, daemon=True).start()
     try:
         for i in range(0,len(pending),args.batch):
+            if stop_requested.is_set():
+                break
             batch = {uuid.uuid4().hex: item for item in pending[i:i+args.batch]}
             metadata = {}
             for fid,(path,h) in batch.items():
@@ -357,6 +380,8 @@ def main():
                     upload_connection = http.client.HTTPSConnection(args.ip, args.port, timeout=180, context=TLS_CONTEXT)
                     try:
                         for fid, (path, h) in batch.items():
+                            if stop_requested.is_set():
+                                break
                             if digest(path) != h:
                                 raise RuntimeError("Source changed during scan")
                             mark(path, h, "uncertain")
@@ -379,6 +404,12 @@ def main():
                                 print(f"Projected transfer duration: {projected:.2f} h (target {args.target_hours:.2f} h; {'above target' if projected > args.target_hours else 'within target'}; estimate varies with file sizes)", flush=True)
                     finally:
                         upload_connection.close()
+                    if stop_requested.is_set():
+                        try:
+                            request(args.ip,args.port,base+"cancel?"+urlencode({"sessionId":session}),fingerprint=fp)
+                        except Exception as exc:
+                            print(f"Session cancellation not confirmed: {exc}. Check LocalSend before resuming.", flush=True)
+                        break
                     continue
                 # The main thread alone writes SQLite. Reserve only actively scheduled files.
                 def upload(fid, path, h):
@@ -437,6 +468,8 @@ def main():
                 raise
             time.sleep(2 if args.yearly_test else 1)
     finally:
+        if stop_requested.is_set():
+            print(f"Paused safely at an upload boundary. {len(pending)-count:,} files remain in this run. Use the same session name to resume.", flush=True)
         print(f"Acknowledged {count} files this run. Verify in Apple Photos.")
         db.close()
 
