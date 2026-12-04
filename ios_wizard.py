@@ -13,7 +13,7 @@ class SourceSelector(QWidget):
         self.adb, self.exif = adb, exif
         self.child = None
         self.process = None
-        self.setWindowTitle("Media Migrator 3.1 - Source selection")
+        self.setWindowTitle("Media Migrator 3.2 - Source selection")
         self.resize(820, 650)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Select source device"))
@@ -25,7 +25,7 @@ class SourceSelector(QWidget):
         self.scan = QPushButton("Scan iPhone media inventory")
         self.scan.clicked.connect(lambda: self.run("scan"))
         layout.addWidget(self.scan)
-        layout.addWidget(QLabel("Pilot file limit (0 = all; requires full staging space)"))
+        layout.addWidget(QLabel("Pilot file limit (0 = all; 32-file staging batches)"))
         self.limit = QSpinBox()
         self.limit.setRange(0, 1000000)
         self.limit.setValue(20)
@@ -35,7 +35,7 @@ class SourceSelector(QWidget):
         layout.addWidget(self.import_button)
         self.status = QLabel("Idle")
         layout.addWidget(self.status)
-        self.stop_scan = QPushButton("Stop inventory scan")
+        self.stop_scan = QPushButton("Stop safely")
         self.stop_scan.setEnabled(False)
         self.stop_scan.clicked.connect(self.cancel_scan)
         layout.addWidget(self.stop_scan)
@@ -46,7 +46,7 @@ class SourceSelector(QWidget):
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(4000)
         layout.addWidget(self.log)
-        layout.addWidget(QLabel("Exact duplicate reports only. Direct iPhone deletion is disabled."))
+        layout.addWidget(QLabel("Exact and decoded-pixel duplicate reports. Direct iPhone deletion is disabled."))
 
     def open_android(self):
         if self.process is not None:
@@ -60,7 +60,7 @@ class SourceSelector(QWidget):
 
     def start_import(self):
         if self.limit.value() == 0:
-            answer = QMessageBox.question(self, "Full staging", "All exposed files will be read over USB and staged on disk before comparison. Ensure sufficient free space. Continue?")
+            answer = QMessageBox.question(self, "Full comparison", "All exposed media will be read over USB in 32-file staging batches. Existing verified copies are not retained twice. Ensure sufficient free space for unmatched files. Continue?")
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self.run("import")
@@ -73,7 +73,10 @@ class SourceSelector(QWidget):
         self.mode = mode
         self.started_at = self.last_output = time.monotonic()
         self.status.setText("Starting " + mode)
-        self.stop_scan.setEnabled(mode == "scan")
+        self.stop_scan.setEnabled(True)
+        self.session = None
+        self.stop_pending = False
+        self.log_buffer = ""
         self.timer.start()
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -85,6 +88,7 @@ class SourceSelector(QWidget):
             from datetime import datetime
             session = ROOT / "exports/iPhone_Media/Reports" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             session.mkdir(parents=True)
+            self.session = session
             self.log.appendPlainText(f"Session: {session}")
             self.process.start("powershell.exe", ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "ios_usb.ps1"), "-Destination", str(session), "-Mode", "scan"])
         else:
@@ -95,7 +99,15 @@ class SourceSelector(QWidget):
             data = bytes(self.process.readAllStandardOutput())
             if data:
                 self.last_output = time.monotonic()
-                self.log.appendPlainText(data.decode("utf-8", "replace").rstrip())
+                decoded = data.decode("utf-8", "replace")
+                self.log.appendPlainText(decoded.rstrip())
+                self.log_buffer += decoded
+                while "\n" in self.log_buffer:
+                    line, self.log_buffer = self.log_buffer.split("\n", 1)
+                    if line.startswith("Session: "):
+                        self.session = Path(line[9:].strip())
+                        if self.stop_pending:
+                            (self.session / "stop.request").touch()
 
     def heartbeat(self):
         elapsed = int(time.monotonic() - self.started_at)
@@ -104,10 +116,16 @@ class SourceSelector(QWidget):
         self.status.setText(f"{self.mode}: {elapsed}s elapsed | Last output: {silence}s ago{warning}")
 
     def cancel_scan(self):
-        if self.process is not None and self.mode == "scan":
-            self.log.appendPlainText("Stopping read-only inventory. No device files modified.")
+        if self.process is not None:
             self.stop_scan.setEnabled(False)
-            self.process.kill()
+            if self.mode == "scan":
+                self.log.appendPlainText("Stopping read-only inventory. No device files modified.")
+                self.process.kill()
+            else:
+                self.stop_pending = True
+                self.log.appendPlainText("Stop requested. Finishing active copy and comparison.")
+                if self.session is not None:
+                    (self.session / "stop.request").touch()
 
     def process_error(self, error):
         if self.process:
