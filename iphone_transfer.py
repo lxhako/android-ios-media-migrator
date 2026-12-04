@@ -57,13 +57,14 @@ def digest(path):
 class PreUploadConnectionError(RuntimeError):
     """Connection failed before any HTTP request was sent."""
 
-def request(ip, port, endpoint, payload=None, file=None, fingerprint=None):
+def request(ip, port, endpoint, payload=None, file=None, fingerprint=None, connection=None):
     ctx = TLS_CONTEXT
     # Retrying the handshake is safe: no HTTP request or media bytes sent yet.
     for attempt in range(4):
-        conn = http.client.HTTPSConnection(ip, port, timeout=180, context=ctx)
+        conn = connection if connection is not None else http.client.HTTPSConnection(ip, port, timeout=180, context=ctx)
         try:
-            conn.connect()
+            if conn.sock is None:
+                conn.connect()
             break
         except (OSError, ssl.SSLError) as exc:
             conn.close()
@@ -88,8 +89,51 @@ def request(ip, port, endpoint, payload=None, file=None, fingerprint=None):
         if not 200 <= response.status < 300:
             raise RuntimeError(f"HTTP {response.status}: {body[:300]!r}")
         return json.loads(body) if body else {}, actual
-    finally:
+    except BaseException:
         conn.close()
+        raise
+    finally:
+        if connection is None:
+            conn.close()
+
+def chronological_files(files, root, exiftool):
+    executable = exiftool or shutil.which("exiftool") or str(Path(__file__).parent / "tools/exiftool/exiftool.exe")
+    print("Reading capture dates for all photos and videos...", flush=True)
+    command = [executable, "-j", "-r", "-DateTimeOriginal", "-CreateDate", "-MediaCreateDate", "-TrackCreateDate", "-CreationDate"]
+    for ext in sorted(EXT):
+        command.extend(["-ext", ext.lstrip(".")])
+    command.append(str(root))
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode not in (0, 1) or not result.stdout.strip():
+        raise RuntimeError("ExifTool scan failed: " + result.stderr[-1000:])
+    if result.stderr.strip():
+        print("ExifTool diagnostics:", result.stderr[-2000:], flush=True)
+    records = {str(Path(row["SourceFile"]).resolve()).casefold(): row for row in json.loads(result.stdout)}
+    entries = []
+    fallback = 0
+    for path in files:
+        row = records.get(str(path.resolve()).casefold(), {})
+        date = None
+        source = "mtime fallback"
+        for tag in ("DateTimeOriginal", "CreationDate", "CreateDate", "MediaCreateDate", "TrackCreateDate"):
+            match = re.match(r"^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})", str(row.get(tag, "")))
+            if match:
+                try:
+                    candidate = datetime(*map(int, match.groups()))
+                    if 1900 <= candidate.year <= datetime.now().year:
+                        date, source = candidate, tag
+                        break
+                except ValueError:
+                    pass
+        if date is None:
+            date = datetime.fromtimestamp(path.stat().st_mtime)
+            fallback += 1
+        entries.append((date, path, source))
+    entries.sort(key=lambda x: (x[0], str(x[1]).casefold(), str(x[1])))
+    print(f"Chronological queue: {len(entries):,} files; {fallback:,} filesystem-date fallbacks.", flush=True)
+    if entries:
+        print(f"Date range: {entries[0][0]} to {entries[-1][0]}", flush=True)
+    return entries
 
 def yearly_sample(files, root, exiftool, end_year):
     images = [p for p in files if p.suffix.lower() not in {".mp4", ".mov", ".m4v"}]
@@ -146,6 +190,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, default=Path(__file__).parent / "exports/Samsung_Media/iPhone_Ready")
     p.add_argument("--ip", required=True)
+    p.add_argument("--chronological", action="store_true", help="Full oldest-first sequential import")
+    p.add_argument("--target-hours", type=float, default=3.0, help="Advisory time target for chronological import")
     p.add_argument("--yearly-test", action="store_true", help="Select up to two distinct photos per available year")
     p.add_argument("--end-year", type=int, default=2026)
     p.add_argument("--exiftool")
@@ -163,6 +209,15 @@ def main():
     args = p.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", args.session):
         p.error("Invalid session name")
+    if args.chronological:
+        if args.yearly_test or args.session == "default":
+            p.error("Chronological mode requires a separate --session and cannot be combined with --yearly-test")
+        if args.exclude_whatsapp or args.exclude_folder or args.deduplicate:
+            p.error("Chronological full import includes every supported file")
+        if args.target_hours <= 0:
+            p.error("Target hours must be positive")
+        args.workers = 1
+        args.limit = 0
     if args.yearly_test:
         if args.session == "default":
             p.error("Yearly test requires a separate --session name")
@@ -191,8 +246,13 @@ def main():
     if args.exclude_whatsapp:
         excluded.update({"whatsapp","com.whatsapp","com.whatsapp.w4b"})
     files = []
+    unsupported = []
     for path in root.rglob("*"):
-        if path.is_symlink() or not path.is_file() or path.suffix.lower() not in EXT:
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.suffix.lower() not in EXT or not path.stat().st_size:
+            if args.chronological:
+                unsupported.append(path)
             continue
         if not path.resolve().is_relative_to(root):
             continue
@@ -206,6 +266,23 @@ def main():
     files.sort()
     if args.yearly_test:
         files = yearly_sample(files, root, args.exiftool, args.end_year)
+    if args.chronological:
+        entries = chronological_files(files, root, args.exiftool)
+        files = [path for date, path, source in entries]
+        import csv
+        report = Path(__file__).parent / "exports/Samsung_Media" / f"chronological_{args.session}.csv"
+        with report.open("w", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["capture_date", "date_source", "relative_path"])
+            for date, path, source in entries:
+                writer.writerow([date.isoformat(" "), source, str(path.relative_to(root))])
+        skipped = report.with_name(report.stem + "_unsupported.csv")
+        with skipped.open("w", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["relative_path", "reason"])
+            for path in unsupported:
+                writer.writerow([str(path.relative_to(root)), "unsupported extension or empty file"])
+        print(f"Queue report: {report}; unsupported/empty: {len(unsupported):,}; report: {skipped}", flush=True)
     print(f"Found {len(files):,} supported files; {sum(x.stat().st_size for x in files)/1024**3:.2f} GiB")
     base = "/api/localsend/v2/"
     client_identity()
@@ -231,7 +308,7 @@ def main():
         key = str(path.resolve())
         old = db.execute("SELECT status FROM transfers WHERE receiver=? AND path=? AND digest=?", (fp,key,h)).fetchone()
         if old:
-            if args.yearly_test and old[0] == "uncertain":
+            if (args.yearly_test or args.chronological) and old[0] == "uncertain":
                 db.close()
                 raise SystemExit("Uncertain previous upload. Check Photos before restarting with a fresh session.")
             continue
@@ -243,7 +320,9 @@ def main():
         if args.limit and len(pending) >= args.limit:
             break
     print(f"Selected {len(pending):,} pending files. GIFs and unsupported formats excluded.")
-    print("Previously acknowledged and uncertain uploads are skipped. Manual LocalSend imports are not tracked.")
+    print("Previously acknowledged uploads are skipped. Manual LocalSend imports are not tracked.")
+    if not (args.chronological or args.yearly_test):
+        print("Uncertain uploads are skipped in legacy mode.")
     if not pending or (not args.yes and input("Type SEND to begin: ").strip() != "SEND"):
         db.close()
         return
@@ -254,7 +333,8 @@ def main():
     transferred = 0
     started = time.monotonic()
     total_bytes = sum(path.stat().st_size for path,h in pending)
-    print(f"Uploading with {args.workers} parallel workers", flush=True)
+    print(f"Uploading with {args.workers} worker(s)", flush=True)
+    upload_connection = None
     try:
         for i in range(0,len(pending),args.batch):
             batch = {uuid.uuid4().hex: item for item in pending[i:i+args.batch]}
@@ -273,6 +353,33 @@ def main():
                     request(args.ip,args.port,base+"cancel?"+urlencode({"sessionId":session}),fingerprint=fp)
                 raise RuntimeError("Batch not fully accepted; stopped without sending this batch")
             try:
+                if args.chronological:
+                    upload_connection = http.client.HTTPSConnection(args.ip, args.port, timeout=180, context=TLS_CONTEXT)
+                    try:
+                        for fid, (path, h) in batch.items():
+                            if digest(path) != h:
+                                raise RuntimeError("Source changed during scan")
+                            mark(path, h, "uncertain")
+                            try:
+                                request(args.ip, args.port, base+"upload?"+urlencode({"sessionId":session,"fileId":fid,"token":tokens[fid]}), file=path, fingerprint=fp, connection=upload_connection)
+                            except PreUploadConnectionError:
+                                db.execute("DELETE FROM transfers WHERE receiver=? AND path=? AND digest=? AND status='uncertain'", (fp,str(path.resolve()),h))
+                                db.commit()
+                                raise
+                            mark(path, h, "acknowledged")
+                            count += 1
+                            transferred += path.stat().st_size
+                            elapsed = max(time.monotonic()-started, .001)
+                            rate = transferred / elapsed
+                            fps = count / elapsed
+                            eta = max((total_bytes-transferred)/max(rate,1), (len(pending)-count)/max(fps,.001))
+                            print(f"{count}/{len(pending)} | {rate/1e6:.2f} MB/s | {fps:.2f} files/s | ETA {eta/60:.1f} min | {path.name}", flush=True)
+                            if count % 250 == 0:
+                                projected = (elapsed + eta)/3600
+                                print(f"Projected transfer duration: {projected:.2f} h (target {args.target_hours:.2f} h; {'above target' if projected > args.target_hours else 'within target'}; estimate varies with file sizes)", flush=True)
+                    finally:
+                        upload_connection.close()
+                    continue
                 # The main thread alone writes SQLite. Reserve only actively scheduled files.
                 def upload(fid, path, h):
                     if digest(path) != h:
