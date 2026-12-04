@@ -108,18 +108,25 @@ New-Item -ItemType Directory -Force -Path $staging | Out-Null
 $journal = Join-Path $Destination "usb_results.csv"
 $count = 0
 $script:lastCompared = -1
+$script:pendingAck = 0
+function WaitComparison {
+    if ($script:pendingAck -le 0) { return }
+    $ack = Join-Path $Destination ("compare_ack_" + $script:pendingAck)
+    $deadline = [DateTime]::UtcNow.AddMinutes(60)
+    while (!(Test-Path -LiteralPath $ack)) {
+        if (!(Get-Process -Id $CoordinatorPID -ErrorAction SilentlyContinue)) { throw "Comparison coordinator exited; staging retained." }
+        if ([DateTime]::UtcNow -gt $deadline) { throw "Comparison acknowledgement timed out; staging retained." }
+        Start-Sleep -Milliseconds 100
+    }
+    Remove-Item -LiteralPath $ack
+    $script:pendingAck = 0
+}
 function CompareBatch {
-    if ($script:lastCompared -eq $count) { return }
+    if ($script:lastCompared -eq $count -or $count -eq 0) { return }
     if ($CoordinatorPID -gt 0) {
-        $ack = Join-Path $Destination ("compare_ack_" + $count)
+        WaitComparison
         Write-Output "COMPARE_BATCH $count $($selected.Count)"
-        $deadline = [DateTime]::UtcNow.AddMinutes(60)
-        while (!(Test-Path -LiteralPath $ack)) {
-            if (!(Get-Process -Id $CoordinatorPID -ErrorAction SilentlyContinue)) { throw "Comparison coordinator exited; staging retained." }
-            if ([DateTime]::UtcNow -gt $deadline) { throw "Comparison acknowledgement timed out; staging retained." }
-            Start-Sleep -Milliseconds 100
-        }
-        Remove-Item -LiteralPath $ack
+        $script:pendingAck = $count
     } elseif ($Python) {
         & $Python -u (Join-Path $PSScriptRoot "ios_compare.py") --session $Destination --android $Android --backup $Backup
         if ($LASTEXITCODE -ne 0) { throw "Comparison failed. Staging retained." }
@@ -130,9 +137,11 @@ foreach ($row in $selected) {
     if (Test-Path -LiteralPath (Join-Path $Destination "stop.request")) {
         Write-Output "Stop requested; reconciling completed copies."
         CompareBatch
+        WaitComparison
         exit 2
     }
     $count++
+    $itemTimer = [Diagnostics.Stopwatch]::StartNew()
     $status = "ERROR"
     $hash = ""
     $target = ""
@@ -176,11 +185,13 @@ foreach ($row in $selected) {
     [pscustomobject]@{relative=$row.relative;size=$row.size;path=$target;sha256=$hash;status=$status} |
         Export-Csv -LiteralPath $journal -Append -NoTypeInformation -Encoding UTF8
     Write-Output "$count/$($selected.Count) $status $($row.relative)"
+    if ($count % $Batch -eq 0) { Write-Output "USB last item duration: $($itemTimer.ElapsedMilliseconds) ms" }
     if ($count % $Batch -eq 0 -or $status -ne "SIZE_CHECKED") { CompareBatch }
-    if ($status -ne "SIZE_CHECKED") { throw "Stopped on copy error. No phone files deleted." }
+    if ($status -ne "SIZE_CHECKED") { WaitComparison; throw "Stopped on copy error. No phone files deleted." }
 }
 
 CompareBatch
+WaitComparison
 if ($script:unresolved -gt 0 -or $script:unknown -gt 0) {
     Write-Output "INCOMPLETE: $script:unresolved unresolved and $script:unknown unsupported inventory objects. No phone files deleted."
     exit 3
