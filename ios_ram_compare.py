@@ -121,9 +121,11 @@ class RamCompare:
         checked=list(self.pool.map(inspect,zip(items,candidates)))
         matches=[]
         for match, inspected in checked:
-            matches.append(match)
+            matches.append((match, next((sig for path,sig,value in inspected if path==match),None)))
             for path,sig,value in inspected:
                 self.cache.execute("INSERT OR REPLACE INTO hashes VALUES(?,?,?,?,?)",(path,*sig,value))
+        def decode_item(source,suffix):
+            return pixels(source if isinstance(source,Path) else io.BytesIO(source),suffix)
         pixel_jobs={}
         for relative,size,h,source,mtime in items:
             if h in self.pixel_values or h in pixel_jobs or relative.suffix.lower() not in PIXELS:
@@ -132,16 +134,20 @@ class RamCompare:
             if cached:
                 self.pixel_values[h]=cached[0]
             else:
-                pixel_jobs[h]=self.pool.submit(pixels,source if isinstance(source,Path) else io.BytesIO(source),relative.suffix)
+                pixel_jobs[h]=self.pool.submit(decode_item,source,relative.suffix)
         for h,job in pixel_jobs.items():
             value=job.result()
             self.pixel_values[h]=value
             if value:
                 self.cache.execute("INSERT OR REPLACE INTO pixel_cache VALUES(?,?)",(h,value))
+            else:
+                print(f"WARNING: Pixel comparison unavailable for SHA256 {h}; exact comparison remains active.",flush=True)
         records=[]
         staged=[]
-        for item,match in zip(items,matches):
+        for item,(match,match_sig) in zip(items,matches):
             relative,size,h,source,mtime=item
+            if match and signature(Path(match))!=match_sig:
+                raise RuntimeError(f"Existing backup changed during verification: {match}")
             if match:
                 status="EXACT_BACKUP_MATCH"
             else:
