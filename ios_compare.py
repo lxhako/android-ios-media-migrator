@@ -67,7 +67,7 @@ def write_reports(db, session):
     counts = dict(db.execute("SELECT status,count(*) FROM results GROUP BY status"))
     print(f"Comparison totals: {counts}",flush=True)
 
-def compare(session, android, backup):
+def compare(session, android, backup, cursor=None, final=True):
     session, android, backup = map(Path.resolve,(session,android,backup))
     backup.mkdir(parents=True,exist_ok=True)
     journal = session / "usb_results.csv"
@@ -81,9 +81,17 @@ def compare(session, android, backup):
         db.commit()
         cache.commit()
         with journal.open(encoding="utf-8-sig",newline="") as stream:
-            pending = [row for row in csv.DictReader(stream) if not db.execute("SELECT 1 FROM results WHERE relative=?",(row["relative"],)).fetchone()]
+            headers = next(csv.reader([stream.readline()]))
+            if cursor is not None and cursor.get("offset"):
+                stream.seek(cursor["offset"])
+            pending = [row for row in csv.DictReader(iter(stream.readline, ""), fieldnames=headers)
+                       if not db.execute("SELECT 1 FROM results WHERE relative=?",(row["relative"],)).fetchone()]
+            next_offset = stream.tell()
         if not pending:
-            write_reports(db,session)
+            if cursor is not None:
+                cursor["offset"] = next_offset
+            if final:
+                write_reports(db,session)
             return
         sizes = defaultdict(list)
         needed = {int(row["size"]) for row in pending if row["status"]=="SIZE_CHECKED"}
@@ -92,6 +100,7 @@ def compare(session, android, backup):
         if not marker.exists():
             print("Indexing existing backup paths...",flush=True)
             cache.execute("CREATE TABLE IF NOT EXISTS paths(path TEXT PRIMARY KEY,size INTEGER)")
+            cache.execute("CREATE INDEX IF NOT EXISTS paths_size ON paths(size)")
             cache.execute("DELETE FROM paths")
             count = 0
             for root in (android/"originals",android/"iPhone_Ready",backup):
@@ -102,6 +111,8 @@ def compare(session, android, backup):
                         print(f"Indexed {count:,} local paths",flush=True)
             cache.commit()
             marker.touch()
+        cache.execute("CREATE INDEX IF NOT EXISTS paths_size ON paths(size)")
+        cache.commit()
         for size in needed:
             sizes[size] = [Path(p) for (p,) in cache.execute("SELECT path FROM paths WHERE size=?",(size,))]
         for row in pending:
@@ -160,7 +171,13 @@ def compare(session, android, backup):
             if path is not None:
                 path.unlink()
             print(f"{status}: {relative}",flush=True)
-        write_reports(db,session)
+        if cursor is not None:
+            cursor["offset"] = next_offset
+        if final:
+            write_reports(db,session)
+        else:
+            counts = dict(db.execute("SELECT status,count(*) FROM results GROUP BY status"))
+            print(f"Comparison totals: {counts}",flush=True)
     finally:
         db.close()
         cache.close()
