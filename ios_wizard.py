@@ -15,7 +15,7 @@ class SourceSelector(QWidget):
         self.adb, self.exif = adb, exif
         self.child = None
         self.process = None
-        self.setWindowTitle("Media Migrator 3.3 - Source selection")
+        self.setWindowTitle("Media Migrator 3.4 - Source selection")
         self.resize(820, 650)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Select source device"))
@@ -27,7 +27,7 @@ class SourceSelector(QWidget):
         self.scan = QPushButton("Scan iPhone media inventory")
         self.scan.clicked.connect(lambda: self.run("scan"))
         layout.addWidget(self.scan)
-        layout.addWidget(QLabel("Pilot file limit (0 = all; 64-file staging batches)"))
+        layout.addWidget(QLabel("Pilot file limit (0 = all; 64-file batches, up to 2 staged)"))
         self.limit = QSpinBox()
         self.limit.setRange(0, 1000000)
         self.limit.setValue(20)
@@ -70,7 +70,7 @@ class SourceSelector(QWidget):
 
     def start_import(self):
         if self.limit.value() == 0:
-            answer = QMessageBox.question(self, "Full comparison", "All exposed media will be read over USB in 64-file staging batches. Existing verified copies are not retained twice. Ensure sufficient free space for unmatched files. Continue?")
+            answer = QMessageBox.question(self, "Full comparison", "All exposed media will be read over USB in two overlapping 64-file batches. Existing verified copies are not retained twice. Ensure sufficient free space for unmatched files. Continue?")
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self.run("import")
