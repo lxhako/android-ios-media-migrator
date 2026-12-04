@@ -24,6 +24,16 @@ $rows = New-Object 'System.Collections.Generic.List[object]'
 $script:inspected = 0
 $script:folderCount = 0
 $script:unknown = 0
+$script:unresolved = 0
+function ValidName([string]$name) {
+    return (![string]::IsNullOrWhiteSpace($name) -and $name -notin @(".","..") -and $name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -lt 0 -and !$name.EndsWith(".") -and !$name.EndsWith(" "))
+}
+function RecordUnresolved([string]$prefix,[string]$name,[string]$reason) {
+    $script:unresolved++
+    [pscustomobject]@{folder=$prefix;object_number=$script:inspected;name=$name;reason=$reason} |
+        Export-Csv -LiteralPath (Join-Path $Destination "inventory_errors.csv") -Append -NoTypeInformation -Encoding UTF8
+    Write-Output "WARNING: Unresolved item $script:inspected in $prefix : $reason"
+}
 $inventory = Join-Path $Destination "inventory.csv"
 function Walk($folder, [string]$prefix) {
     $script:folderCount++
@@ -36,9 +46,21 @@ function Walk($folder, [string]$prefix) {
         if ($script:inspected % 25 -eq 0) {
             Write-Output "Inspected $script:inspected objects | Media: $($rows.Count) | Unknown: $script:unknown | Folder: $prefix"
         }
-        $name = [string]$item.Name
-        if (!$name -or $name -in @(".","..") -or $name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name.EndsWith(".") -or $name.EndsWith(" ")) {
-            throw "Unsafe or unavailable device filename: $name"
+        $name = ""
+        try { $name = [string]$item.Name } catch {}
+        if (!(ValidName $name)) {
+            Write-Output "Retrying unavailable filename in $prefix (object $script:inspected)"
+            for ($attempt=1; $attempt -le 3; $attempt++) {
+                Start-Sleep -Milliseconds 500
+                try { $name = [string]$item.Name } catch {}
+                if (ValidName $name) { break }
+                try { $name = [string]$item.ExtendedProperty("System.FileName") } catch {}
+                if (ValidName $name) { break }
+            }
+            if (!(ValidName $name)) {
+                RecordUnresolved $prefix $name "Filename unavailable after retries"
+                continue
+            }
         }
         if ($item.IsFolder) {
             $relative = Join-Path $prefix $name
@@ -51,8 +73,9 @@ function Walk($folder, [string]$prefix) {
                     if ($actual) { $name = $actual }
                 } catch {}
             }
-            if (!$name -or $name -in @(".","..") -or $name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name.EndsWith(".") -or $name.EndsWith(" ")) {
-                throw "Unsafe or unavailable device filename: $name"
+            if (!(ValidName $name)) {
+                RecordUnresolved $prefix $name "Unsafe filename after property lookup"
+                continue
             }
             if ([IO.Path]::GetExtension($name).ToLowerInvariant() -notin $extensions) {
                 $script:unknown++
@@ -76,7 +99,8 @@ $rows | Select-Object relative,size | Export-Csv -LiteralPath $inventory -NoType
 Write-Output "Inventory: $($rows.Count) media files | Inspected: $script:inspected | Unknown: $script:unknown | Folders: $script:folderCount"
 Write-Output "Inventory sizes are intentionally unknown until import. Includes edit sidecars and Live Photo components."
 if ($rows.Count -eq 0) { throw "No media exposed by iPhone." }
-if ($Mode -eq "scan") { exit 0 }
+Write-Output "Unresolved inventory objects: $script:unresolved"
+if ($Mode -eq "scan") { if ($script:unresolved -gt 0) { exit 3 }; exit 0 }
 $selected = @($rows.ToArray())
 $staging = Join-Path $Destination "staging"
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
@@ -142,3 +166,7 @@ foreach ($row in $selected) {
 }
 
 CompareBatch
+if ($script:unresolved -gt 0) {
+    Write-Output "INCOMPLETE: $script:unresolved inventory objects could not be identified. Review inventory_errors.csv. No phone files deleted."
+    exit 3
+}
