@@ -1,7 +1,11 @@
 param(
     [Parameter(Mandatory=$true)][string]$Destination,
     [ValidateSet("scan","import")][string]$Mode = "scan",
-    [int]$Limit = 0
+    [int]$Limit = 0,
+    [int]$Batch = 32,
+    [string]$Python = "",
+    [string]$Android = "",
+    [string]$Backup = ""
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -27,6 +31,7 @@ function Walk($folder, [string]$prefix) {
     $items = $folder.Items()
     Write-Output "Enumerating $prefix"
     foreach ($item in $items) {
+        if (Test-Path -LiteralPath (Join-Path $Destination "stop.request")) { throw "Inventory stopped by user." }
         $script:inspected++
         if ($script:inspected % 25 -eq 0) {
             Write-Output "Inspected $script:inspected objects | Media: $($rows.Count) | Unknown: $script:unknown | Folder: $prefix"
@@ -77,7 +82,17 @@ $staging = Join-Path $Destination "staging"
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 $journal = Join-Path $Destination "usb_results.csv"
 $count = 0
+function CompareBatch {
+    if (!$Python) { return }
+    & $Python -u (Join-Path $PSScriptRoot "ios_compare.py") --session $Destination --android $Android --backup $Backup
+    if ($LASTEXITCODE -ne 0) { throw "Comparison failed. Staging retained." }
+}
 foreach ($row in $selected) {
+    if (Test-Path -LiteralPath (Join-Path $Destination "stop.request")) {
+        Write-Output "Stop requested; reconciling completed copies."
+        CompareBatch
+        exit 2
+    }
     $count++
     $status = "ERROR"
     $hash = ""
@@ -122,5 +137,8 @@ foreach ($row in $selected) {
     [pscustomobject]@{relative=$row.relative;size=$row.size;path=$target;sha256=$hash;status=$status} |
         Export-Csv -LiteralPath $journal -Append -NoTypeInformation -Encoding UTF8
     Write-Output "$count/$($selected.Count) $status $($row.relative)"
+    if ($count % $Batch -eq 0 -or $status -ne "SIZE_CHECKED") { CompareBatch }
     if ($status -ne "SIZE_CHECKED") { throw "Stopped on copy error. No phone files deleted." }
 }
+
+CompareBatch
