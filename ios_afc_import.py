@@ -84,8 +84,13 @@ async def main(args):
     total=len(rows)
     total_bytes=sum(row[2] for row in rows)
     print(f"Inventory: {total} media files | {total_bytes/1e9:.2f} GB | Unsupported: {len(unknown)}",flush=True)
+    print(f"DATA_TOTAL {total_bytes} {len(unknown)}",flush=True)
+    if unknown:
+        print(f"WARNING: {len(unknown)} unsupported files excluded; see unsupported.csv.",flush=True)
+    if stop.exists():
+        return 2
     if args.mode=="scan":
-        return 0
+        return 3 if unknown else 0
     staging=session/"staging"
     staging.mkdir()
     journal=session/"usb_results.csv"
@@ -163,6 +168,7 @@ async def main(args):
         elapsed=max(.001,time.monotonic()-started)
         rate=done/elapsed
         eta=max((total-done)/rate,(total_bytes-verified_bytes)*elapsed/max(1,verified_bytes))
+        print(f"VERIFIED_BYTES {verified_bytes}",flush=True)
         print(f"PROGRESS {done} {total} {rate:.4f} {eta:.1f}",flush=True)
 
     try:
@@ -195,6 +201,7 @@ async def main(args):
                         copied+=len(results)
                         transferred+=sum(row[1] for row in results)
                         print(f"{copied}/{total} SIZE_CHECKED AFC batch",flush=True)
+                        print(f"TRANSFERRED_BYTES {transferred}",flush=True)
                         print(f"THROUGHPUT {transferred/1e6/max(.001,time.monotonic()-started):.2f}",flush=True)
                 if pending is not None:
                     await pending
@@ -212,6 +219,9 @@ async def main(args):
     if copied!=total or compared!=total:
         raise RuntimeError("Incomplete AFC import")
     print("Finished. No device media modified.",flush=True)
+    if unknown:
+        print("WARNING: Supported media complete; unsupported files were not backed up.",flush=True)
+        return 3
     return 0
 
 if __name__=="__main__":
@@ -223,4 +233,9 @@ if __name__=="__main__":
     args=parser.parse_args()
     if args.limit<0:
         parser.error("Limit must be nonnegative")
-    raise SystemExit(asyncio.run(main(args)))
+    try:
+        raise SystemExit(asyncio.run(main(args)))
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        raise SystemExit(1)
