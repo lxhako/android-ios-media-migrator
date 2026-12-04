@@ -98,11 +98,13 @@ def main():
     session = output / "Reports" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     session.mkdir(parents=True)
     command = ["powershell.exe","-NoProfile","-STA","-ExecutionPolicy","Bypass","-File",str(ROOT / "ios_usb.ps1"),"-Destination",str(session),"-Mode",args.mode,"-Limit",str(args.limit)]
-    # For full imports, staged data may require free space up to the device library size.
+    if args.mode == "import":
+        command.extend(["-Batch","32","-Python",sys.executable,"-Android",str(args.android.resolve()),"-Backup",str(output/"originals")])
     print(f"Session: {session}",flush=True)
     result = subprocess.run(command)
-    if args.mode == "import" and (session / "usb_results.csv").exists():
-        reconcile(session,args.android.resolve(),output / "originals")
+    # The PowerShell worker reconciles each batch; do not run the legacy reconciliation again.
+    if args.mode == "import" and (session / "stop.request").exists():
+        print("Stopped. Completed batches retained; no phone files modified.",flush=True)
     if result.returncode:
         raise SystemExit(result.returncode)
     print("Finished. No device media modified.",flush=True)
