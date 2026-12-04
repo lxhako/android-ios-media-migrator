@@ -52,15 +52,17 @@ class RamCompare:
         self.pool=ThreadPoolExecutor(max_workers=4)
         self.counts=Counter()
         self.pixel_values={}
+        self.new_paths=defaultdict(list)
         print(f"Local index ready: {count:,} paths",flush=True)
 
-    def verify_candidate(self,path,size,h):
+    def inspect_candidate(self,path,size):
         try:
             sig=signature(path)
             if sig[0]!=size:
                 return None
-            if digest(path)==h and signature(path)==sig:
-                return str(path)
+            value=digest(path)
+            if signature(path)==sig:
+                return (str(path),sig,value)
         except OSError:
             return None
         return None
@@ -108,12 +110,20 @@ class RamCompare:
         def inspect(job):
             item,paths=job
             relative,size,h,source,mtime=item
+            inspected=[]
             for path in paths:
-                match=self.verify_candidate(path,size,h)
-                if match:
-                    return match
-            return None
-        matches=list(self.pool.map(inspect,zip(items,candidates)))
+                result=self.inspect_candidate(path,size)
+                if result:
+                    inspected.append(result)
+                    if result[2]==h:
+                        return result[0],inspected
+            return None,inspected
+        checked=list(self.pool.map(inspect,zip(items,candidates)))
+        matches=[]
+        for match, inspected in checked:
+            matches.append(match)
+            for path,sig,value in inspected:
+                self.cache.execute("INSERT OR REPLACE INTO hashes VALUES(?,?,?,?,?)",(path,*sig,value))
         pixel_jobs={}
         for relative,size,h,source,mtime in items:
             if h in self.pixel_values or h in pixel_jobs or relative.suffix.lower() not in PIXELS:
@@ -136,8 +146,9 @@ class RamCompare:
                 status="EXACT_BACKUP_MATCH"
             else:
                 # A previous item in the same batch may have just saved this content.
-                for path in self.paths[size][-len(items):]:
-                    if self.verify_candidate(path,size,h):
+                for path in self.new_paths.get((size,h),[]):
+                    checked_path=self.inspect_candidate(path,size)
+                    if checked_path and checked_path[2]==h:
                         match=str(path)
                         break
                 if match:
@@ -145,6 +156,7 @@ class RamCompare:
                 else:
                     match=self.save(relative,source,size,h,mtime)
                     self.paths[size].append(Path(match))
+                    self.new_paths[(size,h)].append(Path(match))
                     status="NEW_BACKUP"
             sig=signature(Path(match))
             self.cache.execute("INSERT OR REPLACE INTO hashes VALUES(?,?,?,?,?)",(match,*sig,h))
