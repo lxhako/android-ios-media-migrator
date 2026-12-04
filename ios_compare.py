@@ -1,5 +1,7 @@
 """Reconcile staged USB files; never modify phone contents."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 import csv
 import hashlib
 import os
@@ -67,7 +69,7 @@ def write_reports(db, session):
     counts = dict(db.execute("SELECT status,count(*) FROM results GROUP BY status"))
     print(f"Comparison totals: {counts}",flush=True)
 
-def compare(session, android, backup, cursor=None, final=True):
+def compare(session, android, backup, cursor=None, final=True, upto=None, workers=1):
     session, android, backup = map(Path.resolve,(session,android,backup))
     backup.mkdir(parents=True,exist_ok=True)
     journal = session / "usb_results.csv"
@@ -84,12 +86,17 @@ def compare(session, android, backup, cursor=None, final=True):
             headers = next(csv.reader([stream.readline()]))
             if cursor is not None and cursor.get("offset"):
                 stream.seek(cursor["offset"])
-            pending = [row for row in csv.DictReader(iter(stream.readline, ""), fieldnames=headers)
-                       if not db.execute("SELECT 1 FROM results WHERE relative=?",(row["relative"],)).fetchone()]
+            reader = csv.DictReader(iter(stream.readline, ""), fieldnames=headers)
+            previous = cursor.get("rows", 0) if cursor is not None else 0
+            records = list(reader if upto is None else islice(reader, max(0, upto-previous)))
+            if upto is not None and previous + len(records) != upto:
+                raise RuntimeError("USB journal shorter than announced batch")
+            pending = [row for row in records if not db.execute("SELECT 1 FROM results WHERE relative=?",(row["relative"],)).fetchone()]
             next_offset = stream.tell()
         if not pending:
             if cursor is not None:
                 cursor["offset"] = next_offset
+                cursor["rows"] = previous + len(records)
             if final:
                 write_reports(db,session)
             return
@@ -115,7 +122,20 @@ def compare(session, android, backup, cursor=None, final=True):
         cache.commit()
         for size in needed:
             sizes[size] = [Path(p) for (p,) in cache.execute("SELECT path FROM paths WHERE size=?",(size,))]
-        for row in pending:
+        def inspect(row):
+            if row["status"] != "SIZE_CHECKED":
+                return "", ""
+            path = Path(row["path"]).resolve()
+            if not path.is_relative_to((session/"staging").resolve()):
+                raise RuntimeError("Unsafe staged path")
+            h = digest(path)
+            if path.stat().st_size != int(row["size"]) or h != row["sha256"]:
+                raise RuntimeError("Staged copy changed")
+            return h, pixel_digest(path)
+        # Limit concurrent image decoding to four workers to bound memory use.
+        with ThreadPoolExecutor(max_workers=max(1,min(4,workers))) as pool:
+            inspected = list(pool.map(inspect,pending))
+        for row, (checked_hash, checked_pixel) in zip(pending,inspected):
             relative = row["relative"]
             size = int(row["size"])
             h = pixel = match = ""
@@ -125,10 +145,10 @@ def compare(session, android, backup, cursor=None, final=True):
                 path = Path(row["path"]).resolve()
                 if not path.is_relative_to((session/"staging").resolve()):
                     raise RuntimeError("Unsafe staged path")
-                h = digest(path)
+                h = checked_hash
                 if path.stat().st_size != size or h != row["sha256"]:
                     raise RuntimeError("Staged copy changed")
-                pixel = pixel_digest(path)
+                pixel = checked_pixel
                 for candidate in sizes[size]:
                     if not candidate.is_file():
                         continue
@@ -173,6 +193,7 @@ def compare(session, android, backup, cursor=None, final=True):
             print(f"{status}: {relative}",flush=True)
         if cursor is not None:
             cursor["offset"] = next_offset
+            cursor["rows"] = previous + len(records)
         if final:
             write_reports(db,session)
         else:
