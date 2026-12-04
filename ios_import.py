@@ -8,6 +8,10 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 import argparse
+import os
+import time
+import re
+from ios_compare import compare
 
 ROOT = Path(__file__).resolve().parent
 EXT = set(".jpg .jpeg .png .heic .heif .webp .gif .bmp .tif .tiff .dng .mp4 .mov .m4v .avi .3gp .aae".split())
@@ -99,14 +103,42 @@ def main():
     session.mkdir(parents=True)
     command = ["powershell.exe","-NoProfile","-STA","-ExecutionPolicy","Bypass","-File",str(ROOT / "ios_usb.ps1"),"-Destination",str(session),"-Mode",args.mode,"-Limit",str(args.limit)]
     if args.mode == "import":
-        command.extend(["-Batch","32","-Python",sys.executable,"-Android",str(args.android.resolve()),"-Backup",str(output/"originals")])
+        command.extend(["-Batch","64","-CoordinatorPID",str(os.getpid())])
     print(f"Session: {session}",flush=True)
-    result = subprocess.run(command)
-    # The PowerShell worker reconciles each batch; do not run the legacy reconciliation again.
+    if args.mode == "scan":
+        raise SystemExit(subprocess.run(command).returncode)
+    cursor = {}
+    started = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace", bufsize=1) as proc:
+        try:
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line.startswith("Inventory:"):
+                    started = time.monotonic()
+                match = re.fullmatch(r"COMPARE_BATCH (\d+) (\d+)", line)
+                if match:
+                    done, total = map(int, match.groups())
+                    compare(session, args.android.resolve(), output/"originals", cursor=cursor, final=False)
+                    elapsed = max(0.001, time.monotonic() - (started or time.monotonic()))
+                    rate = done / elapsed
+                    eta = max(0, (total-done)/rate)
+                    print(f"PROGRESS {done} {total} {rate:.4f} {eta:.1f}", flush=True)
+                    (session / f"compare_ack_{done}").touch()
+                else:
+                    print(line, flush=True)
+            result_code = proc.wait()
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            compare(session, args.android.resolve(), output/"originals", cursor=cursor, final=True)
+    # Completed results and any retained staging remain on disk.
     if args.mode == "import" and (session / "stop.request").exists():
         print("Stopped. Completed batches retained; no phone files modified.",flush=True)
-    if result.returncode:
-        raise SystemExit(result.returncode)
+    if result_code:
+        raise SystemExit(result_code)
     print("Finished. No device media modified.",flush=True)
 
 if __name__ == "__main__":
