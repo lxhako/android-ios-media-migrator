@@ -92,6 +92,7 @@ class SourceSelector(QWidget):
         self.eta_label.setText("Estimated finish: awaiting inventory and first comparison batch")
         self.totals_label.setText("Copied: 0 | Compared: 0")
         self.last_eta = None
+        self.comparison_totals = ""
         self.timer.start()
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -142,9 +143,9 @@ class SourceSelector(QWidget):
             self.progress.setValue(self.compared_files)
             self.last_eta = (float(rate),float(eta),time.monotonic())
         if line.startswith("Comparison totals:"):
-            self.totals_label.setText(f"Copied: {self.copied_files:,} | Compared: {self.compared_files:,} | {line}")
-        elif match:
-            self.totals_label.setText(f"Copied: {self.copied_files:,} | Compared: {self.compared_files:,}")
+            self.comparison_totals = line
+        if self.total_files:
+            self.totals_label.setText(f"Copied: {self.copied_files:,} | Compared: {self.compared_files:,} / {self.total_files:,} | {self.comparison_totals}")
  
     def heartbeat(self):
         elapsed = int(time.monotonic() - self.started_at)
@@ -158,7 +159,10 @@ class SourceSelector(QWidget):
             remaining = max(0,int(eta-(time.monotonic()-measured)))
             hours, rem = divmod(remaining,3600)
             minutes, seconds = divmod(rem,60)
-            self.eta_label.setText(f"{rate:.2f} files/s | Remaining: {hours}h {minutes}m {seconds}s | Estimated finish: {finish:%d.%m. %H:%M} (last batch estimate)")
+            if remaining == 0 and self.compared_files < self.total_files:
+                self.eta_label.setText(f"{rate:.2f} files/s | Estimate overdue; awaiting next batch")
+            else:
+                self.eta_label.setText(f"{rate:.2f} files/s | Remaining: {hours}h {minutes}m {seconds}s | Estimated finish: {finish:%d.%m. %H:%M} (last batch estimate)")
 
     def cancel_scan(self):
         if self.process is not None:
