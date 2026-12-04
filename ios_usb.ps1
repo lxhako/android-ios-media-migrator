@@ -5,7 +5,8 @@ param(
     [int]$Batch = 32,
     [string]$Python = "",
     [string]$Android = "",
-    [string]$Backup = ""
+    [string]$Backup = "",
+    [int]$CoordinatorPID = 0
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -100,16 +101,30 @@ Write-Output "Inventory: $($rows.Count) media files | Inspected: $script:inspect
 Write-Output "Inventory sizes are intentionally unknown until import. Includes edit sidecars and Live Photo components."
 if ($rows.Count -eq 0) { throw "No media exposed by iPhone." }
 Write-Output "Unresolved inventory objects: $script:unresolved"
-if ($Mode -eq "scan") { if ($script:unresolved -gt 0) { exit 3 }; exit 0 }
+if ($Mode -eq "scan") { if ($script:unresolved -gt 0 -or $script:unknown -gt 0) { exit 3 }; exit 0 }
 $selected = @($rows.ToArray())
 $staging = Join-Path $Destination "staging"
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 $journal = Join-Path $Destination "usb_results.csv"
 $count = 0
+$script:lastCompared = -1
 function CompareBatch {
-    if (!$Python) { return }
-    & $Python -u (Join-Path $PSScriptRoot "ios_compare.py") --session $Destination --android $Android --backup $Backup
-    if ($LASTEXITCODE -ne 0) { throw "Comparison failed. Staging retained." }
+    if ($script:lastCompared -eq $count) { return }
+    if ($CoordinatorPID -gt 0) {
+        $ack = Join-Path $Destination ("compare_ack_" + $count)
+        Write-Output "COMPARE_BATCH $count $($selected.Count)"
+        $deadline = [DateTime]::UtcNow.AddMinutes(60)
+        while (!(Test-Path -LiteralPath $ack)) {
+            if (!(Get-Process -Id $CoordinatorPID -ErrorAction SilentlyContinue)) { throw "Comparison coordinator exited; staging retained." }
+            if ([DateTime]::UtcNow -gt $deadline) { throw "Comparison acknowledgement timed out; staging retained." }
+            Start-Sleep -Milliseconds 100
+        }
+        Remove-Item -LiteralPath $ack
+    } elseif ($Python) {
+        & $Python -u (Join-Path $PSScriptRoot "ios_compare.py") --session $Destination --android $Android --backup $Backup
+        if ($LASTEXITCODE -ne 0) { throw "Comparison failed. Staging retained." }
+    }
+    $script:lastCompared = $count
 }
 foreach ($row in $selected) {
     if (Test-Path -LiteralPath (Join-Path $Destination "stop.request")) {
@@ -150,7 +165,7 @@ foreach ($row in $selected) {
                     if ($complete) { break }
                 } catch {}
             }
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds 75
         }
         if (!$complete) { throw "Copy timed out or size mismatch. Partial staging retained." }
         $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -166,7 +181,7 @@ foreach ($row in $selected) {
 }
 
 CompareBatch
-if ($script:unresolved -gt 0) {
-    Write-Output "INCOMPLETE: $script:unresolved inventory objects could not be identified. Review inventory_errors.csv. No phone files deleted."
+if ($script:unresolved -gt 0 -or $script:unknown -gt 0) {
+    Write-Output "INCOMPLETE: $script:unresolved unresolved and $script:unknown unsupported inventory objects. No phone files deleted."
     exit 3
 }
