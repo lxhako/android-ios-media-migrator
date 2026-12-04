@@ -70,7 +70,7 @@ class SourceSelector(QWidget):
         grid.addWidget(self.import_button,2,1)
         layout.addWidget(controls)
         layout.addWidget(QLabel("Connect an unlocked iPhone, trust this PC and keep original media formats."))
-        panel = QFrame(objectName="panel")
+        panel = QFrame()
         panel.setObjectName("panel")
         stats = QGridLayout(panel)
         stats.setContentsMargins(16,16,16,16)
@@ -156,6 +156,39 @@ class SourceSelector(QWidget):
     def run(self, mode):
         if self.process is not None:
             return
+        try:
+            self._run(mode)
+        except Exception:
+            import traceback
+            details = traceback.format_exc()
+            self.timer.stop()
+            self.log.appendPlainText(details)
+            self.errors.appendPlainText(details)
+            if self.error_path:
+                try:
+                    with self.error_path.open('a', encoding='utf-8') as stream:
+                        stream.write(details+'\n')
+                except OSError:
+                    pass
+            if self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning:
+                self.stop_scan.setEnabled(True)
+                self.status.setText('Startup error; process still active. Stop safely before retrying.')
+            else:
+                if self.process is not None:
+                    self.process.deleteLater()
+                    self.process = None
+                for control in (self.scan, self.engine, self.limit, self.android_button, self.import_button):
+                    control.setEnabled(True)
+                self.stop_scan.setEnabled(False)
+                self.progress.setRange(0,100)
+                self.progress.setValue(0)
+                self.status.setText('Startup failed')
+            self.eta_label.setText('See Errors and warnings for details')
+            self.toggle_log.setChecked(True)
+            self.tabs.setCurrentWidget(self.errors)
+            self.metrics['errors'].setText('1')
+
+    def _run(self, mode):
         self.scan.setEnabled(False)
         self.engine.setEnabled(False)
         self.limit.setEnabled(False)
@@ -199,11 +232,11 @@ class SourceSelector(QWidget):
         self.process.finished.connect(self.finished)
         self.process.errorOccurred.connect(self.process_error)
         self.afc_mode = self.engine.currentIndex() == 0
+        self.record_line("Starting " + ("Fast AFC USB (4 connections)" if self.afc_mode else "Windows USB") + " | " + mode)
         if self.afc_mode:
             self.process.start(sys.executable, ["-u", str(ROOT / "ios_afc_import.py"), "--mode", mode, "--limit", str(self.limit.value() if mode == "import" else 0)])
         elif mode == "scan":
             # Launch the read-only scanner directly so cancellation stops the actual process.
-            from datetime import datetime
             session = ROOT / "exports/iPhone_Media/Reports" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             session.mkdir(parents=True)
             self.session = session
