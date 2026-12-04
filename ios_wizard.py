@@ -19,7 +19,7 @@ class SourceSelector(QWidget):
         self.adb, self.exif = adb, exif
         self.child = None
         self.process = None
-        self.setWindowTitle("Media Migrator 4.0")
+        self.setWindowTitle("Media Migrator 4.1")
         self.resize(1040, 850)
         self.setStyleSheet("""
             QWidget { background: #101827; color: #e5edf8; font-size: 13px; }
@@ -38,7 +38,7 @@ class SourceSelector(QWidget):
         layout.setContentsMargins(22,20,22,20)
         layout.setSpacing(12)
         heading = QHBoxLayout()
-        title = QLabel("Media Migrator 4.0")
+        title = QLabel("Media Migrator 4.1")
         title.setStyleSheet("font-size: 25px; font-weight: 700;")
         heading.addWidget(title)
         heading.addStretch()
@@ -53,7 +53,7 @@ class SourceSelector(QWidget):
         grid.setContentsMargins(16,16,16,16)
         grid.addWidget(QLabel("Transfer engine"),0,0)
         self.engine = QComboBox()
-        self.engine.addItems(["Fast AFC USB (4 connections)", "Compatible Windows USB"])
+        self.engine.addItems(["Fast AFC USB (4 connections, RAM-first)", "Compatible Windows USB"])
         grid.addWidget(self.engine,0,1)
         grid.addWidget(QLabel("File limit (0 = full library)"),1,0)
         self.limit = QSpinBox()
@@ -75,7 +75,7 @@ class SourceSelector(QWidget):
         stats = QGridLayout(panel)
         stats.setContentsMargins(16,16,16,16)
         self.metrics = {}
-        for i,(key,label) in enumerate([("files","Files verified"),("speed","Files / second"),("mb","USB MB / second"),("matches","Existing backups"),("new","New backups"),("eta","Remaining time"),("left","Files remaining"),("percent","Progress remaining"),("data","Data verified"),("elapsed","Elapsed time"),("duplicates","Exact duplicate groups"),("errors","Errors / warnings")]):
+        for i,(key,label) in enumerate([("files","Files verified"),("speed","Files / second"),("mb","USB MB / second (active)"),("matches","Existing backups"),("new","New backups"),("eta","Remaining time"),("left","Files remaining"),("percent","Progress remaining"),("data","Data verified"),("elapsed","Elapsed time"),("duplicates","Exact duplicate groups"),("errors","Errors / warnings")]):
             box = QVBoxLayout()
             box.addWidget(QLabel(label))
             value=QLabel("0" if key in ("files","matches","new") else "-")
@@ -95,6 +95,21 @@ class SourceSelector(QWidget):
         self.totals_label.setWordWrap(True)
         stats.addWidget(self.totals_label,7,0,1,3)
         layout.addWidget(panel)
+        self.hardware = QLabel("Hardware: awaiting live measurements")
+        self.hardware.setWordWrap(True)
+        layout.addWidget(self.hardware)
+        self.gpu_process = QProcess(self)
+        self.gpu_process.readyReadStandardOutput.connect(self.read_gpu)
+        self.gpu_process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.gpu_text = "GPU: unavailable"
+        self.gpu_tick = 0
+        self.gpu_program = __import__("shutil").which("nvidia-smi")
+        try:
+            import psutil
+            self.psutil = psutil
+            psutil.cpu_percent(None)
+        except ImportError:
+            self.psutil = None
         actions=QHBoxLayout()
         self.stop_scan=QPushButton("Stop safely")
         self.stop_scan.setEnabled(False)
@@ -232,7 +247,7 @@ class SourceSelector(QWidget):
         self.process.finished.connect(self.finished)
         self.process.errorOccurred.connect(self.process_error)
         self.afc_mode = self.engine.currentIndex() == 0
-        self.record_line("Starting " + ("Fast AFC USB (4 connections)" if self.afc_mode else "Windows USB") + " | " + mode)
+        self.record_line("Starting " + ("Fast AFC USB (4 connections, RAM-first)" if self.afc_mode else "Windows USB") + " | " + mode)
         if self.afc_mode:
             self.process.start(sys.executable, ["-u", str(ROOT / "ios_afc_import.py"), "--mode", mode, "--limit", str(self.limit.value() if mode == "import" else 0)])
         elif mode == "scan":
@@ -246,7 +261,8 @@ class SourceSelector(QWidget):
             self.process.start(sys.executable, ["-u", str(ROOT / "ios_import.py"), "--mode", mode, "--limit", str(self.limit.value())])
 
     def record_line(self, line, force_error=False):
-        self.log.appendPlainText(line)
+        if not line.startswith("EXACT_BACKUP_MATCH:"):
+            self.log.appendPlainText(line)
         if self.log_path:
             with self.log_path.open("a",encoding="utf-8") as stream:
                 stream.write(line+"\n")
@@ -297,6 +313,8 @@ class SourceSelector(QWidget):
             self.last_eta = (float(rate),float(eta),time.monotonic())
             self.metrics["files"].setText(f"{self.compared_files:,} / {self.total_files:,}")
             self.metrics["speed"].setText(f"{float(rate):.2f}")
+        if line.startswith("DUPLICATE_GROUPS "):
+            self.metrics["duplicates"].setText(line.split()[1])
         if line.startswith("THROUGHPUT "):
             self.metrics["mb"].setText(line.split()[1])
         if line.startswith("Comparison totals:"):
@@ -315,12 +333,32 @@ class SourceSelector(QWidget):
             self.transferred_bytes=int(line.split()[1])
         if self.total_bytes:
             self.metrics["data"].setText(f"{self.verified_bytes/1e9:.2f} / {self.total_bytes/1e9:.2f} GB")
-        if self.total_files:
+        if self.total_files and self.mode != "scan":
             self.metrics["left"].setText(f"{max(0,self.total_files-self.compared_files):,}")
             self.metrics["percent"].setText(f"{100*(1-self.compared_files/self.total_files):.2f}%")
-            self.totals_label.setText(f"Copied: {self.copied_files:,} | Compared: {self.compared_files:,} / {self.total_files:,} | {self.comparison_totals}")
+            self.totals_label.setText(f"Read: {self.copied_files:,} | Compared: {self.compared_files:,} / {self.total_files:,} | {self.comparison_totals}")
  
+    def read_gpu(self):
+        raw=bytes(self.gpu_process.readAllStandardOutput()).decode("utf-8","replace").strip()
+        match=re.search(r"(\d+)\s*,\s*(\d+)\s*,\s*(\d+)",raw)
+        if match:
+            usage,used,total=match.groups()
+            self.gpu_text=f"GPU {usage}% | VRAM {used}/{total} MiB"
+
+    def update_hardware(self):
+        if self.psutil:
+            ram=self.psutil.virtual_memory()
+            disk=self.psutil.disk_usage(str(ROOT))
+            cpu=self.psutil.cpu_percent(None)
+            self.hardware.setText(f"CPU {cpu:.0f}% | RAM {ram.used/2**30:.1f}/{ram.total/2**30:.1f} GiB | Free disk {disk.free/2**30:.1f} GiB | {self.gpu_text}")
+        else:
+            self.hardware.setText(self.gpu_text)
+        self.gpu_tick+=1
+        if self.gpu_program and self.gpu_tick%5==1 and self.gpu_process.state()==QProcess.ProcessState.NotRunning:
+            self.gpu_process.start(self.gpu_program,["--query-gpu=utilization.gpu,memory.used,memory.total","--format=csv,noheader,nounits"])
+
     def heartbeat(self):
+        self.update_hardware()
         elapsed = int(time.monotonic() - self.started_at)
         silence = int(time.monotonic() - self.last_output)
         self.metrics["elapsed"].setText(f"{elapsed//3600}h {(elapsed%3600)//60}m {elapsed%60}s")
