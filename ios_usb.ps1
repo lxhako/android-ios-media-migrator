@@ -7,40 +7,72 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $Destination = [IO.Path]::GetFullPath($Destination)
 New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+Write-Output "Opening Windows portable device interface..."
 $shell = New-Object -ComObject Shell.Application
+Write-Output "Searching This PC for iPhone..."
 $phones = @($shell.NameSpace(17).Items() | Where-Object { $_.IsFolder -and $_.Name -match 'iPhone' })
 if ($phones.Count -ne 1) { throw "Connect and unlock exactly one iPhone and trust this PC." }
+Write-Output "iPhone detected. Opening storage..."
 $storage = @($phones[0].GetFolder.Items() | Where-Object { $_.IsFolder })
 if (!$storage.Count) { throw "iPhone storage not visible. Unlock and trust the PC." }
 $extensions = @(".jpg",".jpeg",".png",".heic",".heif",".webp",".gif",".bmp",".tif",".tiff",".dng",".mp4",".mov",".m4v",".avi",".3gp",".aae")
 $rows = New-Object 'System.Collections.Generic.List[object]'
+$script:inspected = 0
+$script:folderCount = 0
+$script:unknown = 0
+$inventory = Join-Path $Destination "inventory.csv"
 function Walk($folder, [string]$prefix) {
-    foreach ($item in $folder.Items()) {
+    $script:folderCount++
+    Write-Output "Opening folder $script:folderCount : $prefix"
+    $items = $folder.Items()
+    Write-Output "Enumerating $prefix"
+    foreach ($item in $items) {
+        $script:inspected++
+        if ($script:inspected % 25 -eq 0) {
+            Write-Output "Inspected $script:inspected objects | Media: $($rows.Count) | Unknown: $script:unknown | Folder: $prefix"
+        }
         $name = [string]$item.Name
         if (!$name -or $name -in @(".","..") -or $name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name.EndsWith(".") -or $name.EndsWith(" ")) {
             throw "Unsafe or unavailable device filename: $name"
         }
-        $relative = if ($prefix) { Join-Path $prefix $name } else { $name }
         if ($item.IsFolder) {
+            $relative = Join-Path $prefix $name
+            Write-Output "Entering $relative"
             Walk $item.GetFolder $relative
-        } elseif ([IO.Path]::GetExtension($name).ToLowerInvariant() -in $extensions) {
-            $size = -1L
-            try {
-                $raw = $item.ExtendedProperty("System.Size")
-                if ($null -ne $raw -and [string]$raw -ne "") { $size = [long]$raw }
-                elseif ($item.Size -gt 0) { $size = [long]$item.Size }
-            } catch {}
-            $rows.Add([pscustomobject]@{relative=$relative; size=$size; item=$item})
-            if ($rows.Count % 1000 -eq 0) { Write-Output "Scanned $($rows.Count) objects" | Out-Host }
+        } else {
+            if ([IO.Path]::GetExtension($name).ToLowerInvariant() -notin $extensions) {
+                try {
+                    $actual = [string]$item.ExtendedProperty("System.FileName")
+                    if ($actual) { $name = $actual }
+                } catch {}
+            }
+            if (!$name -or $name -in @(".","..") -or $name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $name.EndsWith(".") -or $name.EndsWith(" ")) {
+                throw "Unsafe or unavailable device filename: $name"
+            }
+            if ([IO.Path]::GetExtension($name).ToLowerInvariant() -notin $extensions) {
+                $script:unknown++
+                if ($script:unknown -le 10) { Write-Output "Unsupported or unknown filename: $name" }
+                continue
+            }
+            $relative = Join-Path $prefix $name
+            $rows.Add([pscustomobject]@{relative=$relative; size=-1L; item=$item})
+            if ($Mode -eq "import" -and $Limit -gt 0 -and $rows.Count -ge $Limit) { return }
         }
+        if ($Mode -eq "import" -and $Limit -gt 0 -and $rows.Count -ge $Limit) { return }
     }
+    Write-Output "Folder complete: $prefix | Media found: $($rows.Count)"
 }
-foreach ($s in $storage) { Walk $s.GetFolder ([string]$s.Name) }
-$rows | Select-Object relative,size | Export-Csv -LiteralPath (Join-Path $Destination "inventory.csv") -NoTypeInformation -Encoding UTF8
-Write-Output "Inventory: $($rows.Count) files (includes edit sidecars and Live Photo components)."
+foreach ($s in $storage) {
+    Write-Output "Opening storage: $($s.Name)"
+    Walk $s.GetFolder ([string]$s.Name)
+    if ($Mode -eq "import" -and $Limit -gt 0 -and $rows.Count -ge $Limit) { break }
+}
+$rows | Select-Object relative,size | Export-Csv -LiteralPath $inventory -NoTypeInformation -Encoding UTF8
+Write-Output "Inventory: $($rows.Count) media files | Inspected: $script:inspected | Unknown: $script:unknown | Folders: $script:folderCount"
+Write-Output "Inventory sizes are intentionally unknown until import. Includes edit sidecars and Live Photo components."
 if ($rows.Count -eq 0) { throw "No media exposed by iPhone." }
 if ($Mode -eq "scan") { exit 0 }
-$selected = if ($Limit -gt 0) { @($rows | Select-Object -First $Limit) } else { @($rows.ToArray()) }
+$selected = @($rows.ToArray())
 $staging = Join-Path $Destination "staging"
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 $journal = Join-Path $Destination "usb_results.csv"
@@ -52,7 +84,14 @@ foreach ($row in $selected) {
     $target = ""
     $temp = ""
     try {
+        Write-Output "Reading size: $($row.relative)"
+        try {
+            $raw = $row.item.ExtendedProperty("System.Size")
+            if ($null -ne $raw -and [string]$raw -ne "") { $row.size = [long]$raw }
+            elseif ($row.item.Size -gt 0) { $row.size = [long]$row.item.Size }
+        } catch {}
         if ($row.size -lt 1) { throw "Missing or zero device size; not verified." }
+        Write-Output "Copying: $($row.relative) ($($row.size) bytes)"
         $target = [IO.Path]::GetFullPath((Join-Path $staging $row.relative))
         if (!$target.StartsWith($staging.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe destination" }
         $parent = Split-Path -Parent $target
