@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import time
 import re
@@ -109,31 +110,59 @@ def main():
         raise SystemExit(subprocess.run(command).returncode)
     cursor = {}
     started = None
+    workers = min(4, max(1, os.cpu_count() or 1))
+    print(f"Performance mode: USB producer + comparison worker + {workers} image verification threads", flush=True)
+
+    def verify_batch(done, total, start_time):
+        tick = time.monotonic()
+        compare(session, args.android.resolve(), output/"originals", cursor=cursor,
+                final=False, upto=done, workers=workers)
+        elapsed = max(0.001, time.monotonic() - start_time)
+        rate = done / elapsed
+        eta = max(0, (total-done)/rate)
+        print(f"Comparison batch duration: {time.monotonic()-tick:.2f}s", flush=True)
+        print(f"PROGRESS {done} {total} {rate:.4f} {eta:.1f}", flush=True)
+        (session / f"compare_ack_{done}").touch()
+
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding="utf-8", errors="replace", bufsize=1) as proc:
-        try:
-            for line in proc.stdout:
-                line = line.rstrip()
-                if line.startswith("Inventory:"):
-                    started = time.monotonic()
-                match = re.fullmatch(r"COMPARE_BATCH (\d+) (\d+)", line)
-                if match:
-                    done, total = map(int, match.groups())
-                    compare(session, args.android.resolve(), output/"originals", cursor=cursor, final=False)
-                    elapsed = max(0.001, time.monotonic() - (started or time.monotonic()))
-                    rate = done / elapsed
-                    eta = max(0, (total-done)/rate)
-                    print(f"PROGRESS {done} {total} {rate:.4f} {eta:.1f}", flush=True)
-                    (session / f"compare_ack_{done}").touch()
-                else:
-                    print(line, flush=True)
-            result_code = proc.wait()
-        except BaseException:
-            proc.kill()
-            proc.wait()
-            raise
-        finally:
-            compare(session, args.android.resolve(), output/"originals", cursor=cursor, final=True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = None
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line.startswith("Inventory:"):
+                        started = time.monotonic()
+                    if future is not None and future.done():
+                        future.result()
+                    match = re.fullmatch(r"COMPARE_BATCH (\d+) (\d+)", line)
+                    if match:
+                        if future is not None:
+                            future.result()
+                        done, total = map(int, match.groups())
+                        future = pool.submit(verify_batch, done, total, started or time.monotonic())
+                        def stop_on_failure(job):
+                            if job.exception() is not None and proc.poll() is None:
+                                proc.kill()
+                        future.add_done_callback(stop_on_failure)
+                    else:
+                        print(line, flush=True)
+                result_code = proc.wait()
+                if future is not None:
+                    future.result()
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                if future is not None:
+                    try:
+                        future.result()
+                    except Exception:
+                        print("Comparison failed; staging retained.", flush=True)
+                        raise
+                compare(session, args.android.resolve(), output/"originals", cursor=cursor,
+                        final=True, workers=workers)
     # Completed results and any retained staging remain on disk.
     if args.mode == "import" and (session / "stop.request").exists():
         print("Stopped. Completed batches retained; no phone files modified.",flush=True)
